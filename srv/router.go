@@ -1,0 +1,247 @@
+package srv
+
+// Router: the pure rules-to-placement function (PRD §5). The scheduler
+// feeds it a queued job, the ordered rules, and a snapshot of backend
+// capacity/health; it returns where the job runs or why it waits.
+// No I/O happens here — every case is table-tested in router_test.go.
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// routeRule is one ordered rule: the first match wins.
+type routeRule struct {
+	ID        int64
+	MatchRepo string // exact "owner/name", glob "owner/*", "" = any
+	// MatchVisibility: "public", "private" or "" (any).
+	MatchVisibility string
+	// MatchProfile: a profile name or "" (any).
+	MatchProfile string
+	// Backends in preference order. Slots is a per-rule concurrency limit
+	// on that backend (0 = the backend's own limit, PRD §5).
+	Backends []routeBackend
+	// OverflowWaitSeconds is how long a job waits for a busy preferred
+	// backend before trying the next (PRD §5). Zero = overflow immediately.
+	OverflowWaitSeconds int
+}
+
+type routeBackend struct {
+	BackendID int64 `json:"backendId"`
+	Slots     int   `json:"slots"`
+}
+
+// backendSnapshot is the scheduler's view of a backend at decision time.
+type backendSnapshot struct {
+	ID      int64
+	Name    string
+	Kind    string // "exedev" | "agent"
+	Arch    string // "arm64" | "amd64" | "either"
+	Enabled bool
+	// Unhealthy: an agent not seen recently, or a backend that failed to
+	// provision three times in a row (PRD §5 health).
+	Unhealthy bool
+	// FreeSlots is the backend's live-instance count subtracted from its
+	// slot limit (instances table is the authority).
+	FreeSlots int
+	// PublicOK is false when this backend may not take public-repo jobs
+	// (agent backends, unless the repo opts in — SEC-1).
+	PublicOK bool
+	// SpendOK is false when the exe.dev monthly spend cap is reached.
+	SpendOK bool
+}
+
+// jobForRoute is what the router knows about a queued job.
+type jobForRoute struct {
+	RepoFullName string
+	Visibility   string // "public" | "private"
+	Profile      string
+	ProfileArch  string // "arm64" | "amd64" | "either"
+	// RepoAllowedOnHost: the repo's explicit per-repo switch (SEC-1).
+	RepoAllowedOnHost bool
+}
+
+// routeDecision tells the scheduler what to do with a job.
+type routeDecision struct {
+	// BackendID is set when Chosen.
+	BackendID int64
+	// RuleID is the rule that matched (for per-rule slot accounting).
+	RuleID int64
+	// Chosen: place on BackendID now. Wait: hold and re-evaluate later.
+	// NoRoute: no rule matched — waiting is config, not load.
+	Chosen  bool
+	Wait    bool
+	NoRoute bool
+	// Reason is the human explanation shown on the Jobs page
+	// ("Mac mini full, overflow in 40s"; PRD §3).
+	Reason string
+}
+
+// routeInput bundles what route() needs; ruleUsage maps ruleID → backendID
+// → live instances that rule placed (for per-rule slot limits). The
+// JSON-facing twin (decoded request bodies) lives in api_v1_handlers.go.
+type routeInput struct {
+	Job          jobForRoute
+	Rules        []routeRule
+	Backends     map[int64]backendSnapshot
+	RuleUsage    map[int64]map[int64]int
+	Now          time.Time
+	WaitingSince time.Time // when the job first became waiting (zero = now)
+}
+
+// route picks where a job runs. Rules are in order; the first rule whose
+// match fields fit the job is used. Within it, backends are tried in order:
+// a healthy backend with a free slot is chosen. The first backend in the
+// rule that is merely busy holds the job until the rule's overflow wait
+// elapses, after which later backends are considered.
+func route(in routeInput) routeDecision {
+	rule := matchRule(in.Job, in.Rules)
+	if rule == nil {
+		return routeDecision{NoRoute: true, Wait: true, Reason: "no routing rule matches this repository — add one on the Router page"}
+	}
+
+	waitingSince := in.WaitingSince
+	if waitingSince.IsZero() {
+		waitingSince = in.Now
+	}
+	overflowAt := waitingSince.Add(time.Duration(rule.OverflowWaitSeconds) * time.Second)
+
+	var firstBusy *routeBackend
+	var firstBusyName string
+	for i := range rule.Backends {
+		rb := rule.Backends[i]
+		b, ok := in.Backends[rb.BackendID]
+		if !ok || !eligible(in.Job, b) {
+			continue
+		}
+		if freeForRule(rule, rb, b, in.RuleUsage) > 0 {
+			if firstBusy != nil && rule.OverflowWaitSeconds > 0 && in.Now.Before(overflowAt) {
+				// A later backend is free, but the preferred one is only
+				// busy: honor the rule's overflow wait (PRD §5).
+				continue
+			}
+			return routeDecision{Chosen: true, BackendID: b.ID, RuleID: rule.ID}
+		}
+		if firstBusy == nil {
+			rbCopy := rb
+			firstBusy = &rbCopy
+			firstBusyName = b.Name
+		}
+	}
+
+	if firstBusy != nil && rule.OverflowWaitSeconds > 0 && in.Now.Before(overflowAt) {
+		remaining := time.Until(overflowAt).Round(time.Second)
+		return routeDecision{
+			Wait:   true,
+			Reason: fmt.Sprintf("%s full, overflow to the next backend in %s", firstBusyName, remaining),
+		}
+	}
+
+	// Every eligible backend is busy or capped (and the overflow wait, if
+	// any, has elapsed): hold with a reason naming why.
+	return routeDecision{Wait: true, Reason: blockedRuleReason(rule, in.Job, in.Backends)}
+}
+
+// freeForRule: the slots usable through this rule — the backend's free
+// slots, capped by the rule's per-backend limit minus what this rule
+// already placed there.
+func freeForRule(rule *routeRule, rb routeBackend, b backendSnapshot, usage map[int64]map[int64]int) int {
+	free := b.FreeSlots
+	if rb.Slots > 0 {
+		ruleFree := rb.Slots - usage[rule.ID][rb.BackendID]
+		if ruleFree < free {
+			free = ruleFree
+		}
+	}
+	return free
+}
+
+func matchRule(job jobForRoute, rules []routeRule) *routeRule {
+	for i := range rules {
+		r := &rules[i]
+		if !repoMatches(r.MatchRepo, job.RepoFullName) {
+			continue
+		}
+		if r.MatchVisibility != "" && r.MatchVisibility != job.Visibility {
+			continue
+		}
+		if r.MatchProfile != "" && r.MatchProfile != job.Profile {
+			continue
+		}
+		return r
+	}
+	return nil
+}
+
+// repoMatches: "" matches any repository; "owner/name" matches exactly;
+// "owner/*" is a glob (a `*` matches within one path segment, as in
+// GitHub's own repo filters).
+func repoMatches(match, fullName string) bool {
+	if match == "" {
+		return true
+	}
+	ok, err := filepath.Match(match, fullName)
+	return err == nil && ok
+}
+
+// eligible: enabled, healthy, architecture-compatible, and allowed for
+// this job's trust level (public repos never reach agent backends without
+// the per-repo switch — SEC-1).
+func eligible(job jobForRoute, b backendSnapshot) bool {
+	return b.Enabled &&
+		!b.Unhealthy &&
+		b.SpendOK &&
+		archOK(job.ProfileArch, b.Arch) &&
+		(job.Visibility != "public" || b.PublicOK || job.RepoAllowedOnHost)
+}
+
+// archOK: a profile of "either" runs anywhere; a backend of "either"
+// provides both. Otherwise the profile's arch must be the backend's.
+func archOK(profileArch, backendArch string) bool {
+	return profileArch == "either" || backendArch == "either" || profileArch == backendArch
+}
+
+// blockedRuleReason explains why a matched rule can place the job nowhere.
+func blockedRuleReason(rule *routeRule, job jobForRoute, backends map[int64]backendSnapshot) string {
+	var reasons []string
+	for _, rb := range rule.Backends {
+		b, ok := backends[rb.BackendID]
+		if !ok {
+			reasons = append(reasons, fmt.Sprintf("backend %d not found", rb.BackendID))
+			continue
+		}
+		switch {
+		case job.Visibility == "public" && !b.PublicOK && !job.RepoAllowedOnHost:
+			// The specific policy reason comes first: it holds whether
+			// the backend is up or not (SEC-1).
+			reasons = append(reasons, b.Name+" does not take public-repo jobs (per-repo switch off)")
+		case !b.Enabled:
+			reasons = append(reasons, b.Name+" is disabled")
+		case b.Unhealthy:
+			reasons = append(reasons, b.Name+" is offline or failing")
+		case !b.SpendOK:
+			reasons = append(reasons, b.Name+" hit its spend cap")
+		case !archOK(job.ProfileArch, b.Arch):
+			reasons = append(reasons, fmt.Sprintf("%s cannot run %s jobs", b.Name, job.ProfileArch))
+		default:
+			reasons = append(reasons, b.Name+" is full")
+		}
+	}
+	if len(reasons) == 0 {
+		return "rule matched but lists no backends"
+	}
+	return strings.Join(reasons, "; ")
+}
+
+// parseRouteBackends decodes a route row's backends_json.
+func parseRouteBackends(raw string) []routeBackend {
+	var out []routeBackend
+	if raw == "" {
+		return out
+	}
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}

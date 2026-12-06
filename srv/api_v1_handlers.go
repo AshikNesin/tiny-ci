@@ -1,0 +1,1065 @@
+package srv
+
+// /api/v1 handlers. The wire types are pinned by web/src/lib/types.ts —
+// change the two together (docs/development.md).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/ashiknesin/tiny-ci/db/dbgen"
+)
+
+// ---- auth ----
+
+func (s *Server) handleV1SetupStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]bool{"setupNeeded": s.setupNeeded()})
+}
+
+func (s *Server) handleV1Setup(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(body.Password) < 8 {
+		writeErr(w, http.StatusBadRequest, "password must be at least 8 characters")
+		return
+	}
+	if !s.setupNeeded() {
+		writeErr(w, http.StatusForbidden, "the admin password is already set")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(body.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "hash password")
+		return
+	}
+	if err := s.setConfig(r.Context(), "admin_password_hash", string(hash)); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "setup", "admin password set")
+	if err := s.setSession(w, r); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": adminUser})
+}
+
+func (s *Server) handleV1Login(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.validPassword(body.Password) {
+		time.Sleep(300 * time.Millisecond) // slow brute force
+		writeEnvelopeErr(w, http.StatusUnauthorized, "BAD_CREDENTIALS", "Wrong password.")
+		return
+	}
+	if err := s.setSession(w, r); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": adminUser})
+}
+
+func (s *Server) handleV1Logout(w http.ResponseWriter, r *http.Request) {
+	s.clearSession(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (s *Server) handleV1Me(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, adminUser)
+}
+
+func (s *Server) handleV1ChangePassword(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Current string `json:"current"`
+		Next    string `json:"next"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.validPassword(body.Current) {
+		writeErr(w, http.StatusForbidden, "current password is wrong")
+		return
+	}
+	if len(body.Next) < 8 {
+		writeErr(w, http.StatusBadRequest, "new password must be at least 8 characters")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(body.Next), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "hash password")
+		return
+	}
+	if err := s.setConfig(r.Context(), "admin_password_hash", string(hash)); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "password.change", "")
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (s *Server) setConfig(ctx context.Context, key, value string) error {
+	return dbgen.New(s.DB).SetConfig(ctx, dbgen.SetConfigParams{Key: key, Value: value, UpdatedAt: time.Now()})
+}
+
+// ---- jobs ----
+
+// jobRow is the Job wire type.
+type jobRow struct {
+	ID          int64      `json:"id"`
+	GithubJobID int64      `json:"githubJobId"`
+	Repo        string     `json:"repo"`
+	RunID       int64      `json:"runId"`
+	JobName     string     `json:"jobName"`
+	Profile     string     `json:"profile"`
+	State       string     `json:"state"`
+	Note        string     `json:"note"`
+	Backend     *string    `json:"backend"`
+	RunnerName  string     `json:"runnerName"`
+	Conclusion  string     `json:"conclusion"`
+	CacheMode   string     `json:"cacheMode"`
+	CacheHit    *int64     `json:"cacheHit"`
+	QueuedAt    *time.Time `json:"queuedAt"`
+	StartedAt   *time.Time `json:"startedAt"`
+	FinishedAt  *time.Time `json:"finishedAt"`
+	HtmlUrl     string     `json:"htmlUrl"`
+}
+
+func (s *Server) jobToRow(j dbgen.Job, backendNames map[int64]string) jobRow {
+	var backend *string
+	if j.BackendID != nil {
+		if name, ok := backendNames[*j.BackendID]; ok {
+			backend = &name
+		}
+	}
+	return jobRow{
+		ID: j.ID, GithubJobID: j.GithubJobID, Repo: j.FullName, RunID: j.RunID,
+		JobName: j.JobName, Profile: j.Profile, State: j.State, Note: j.Note,
+		Backend: backend, RunnerName: j.RunnerName, Conclusion: j.Conclusion,
+		CacheMode: j.CacheMode, CacheHit: j.CacheHit, QueuedAt: j.QueuedAt,
+		StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, HtmlUrl: j.HtmlUrl,
+	}
+}
+
+func (s *Server) backendNames(ctx context.Context) map[int64]string {
+	names := map[int64]string{}
+	rows, err := dbgen.New(s.DB).ListBackends(ctx)
+	if err != nil {
+		return names
+	}
+	for _, b := range rows {
+		names[b.ID] = b.Name
+	}
+	return names
+}
+
+func (s *Server) handleV1Jobs(w http.ResponseWriter, r *http.Request) {
+	q := dbgen.New(s.DB)
+	limit := int64(100)
+	if l := r.URL.Query().Get("limit"); l != "" {
+		if n, err := strconv.ParseInt(l, 10, 64); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	jobs, err := q.ListJobs(r.Context(), limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	stats, err := q.JobStats(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	names := s.backendNames(r.Context())
+	rows := make([]jobRow, 0, len(jobs))
+	for _, j := range jobs {
+		rows = append(rows, s.jobToRow(j, names))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobs": rows,
+		"stats": map[string]int64{
+			"queued":    stats.Queued,
+			"active":    stats.Active,
+			"succeeded": stats.Succeeded,
+			"failed":    stats.Failed,
+		},
+	})
+}
+
+func (s *Server) handleV1JobDetail(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad job id")
+		return
+	}
+	q := dbgen.New(s.DB)
+	job, err := q.GetJob(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such job")
+		return
+	}
+	names := s.backendNames(r.Context())
+	var instance map[string]any
+	if job.InstanceID != nil {
+		if inst, err := q.GetInstance(r.Context(), *job.InstanceID); err == nil {
+			instance = map[string]any{
+				"id": inst.ID, "externalId": inst.ExternalID, "state": inst.State,
+				"exitCode": inst.ExitCode, "createdAt": inst.CreatedAt, "destroyedAt": inst.DestroyedAt,
+			}
+		}
+	}
+	events, _ := q.ListJobEvents(r.Context(), id)
+	var labels []string
+	_ = json.Unmarshal([]byte(job.Labels), &labels)
+	evRows := make([]map[string]any, 0, len(events))
+	for _, e := range events {
+		evRows = append(evRows, map[string]any{"at": e.At, "state": e.State, "note": e.Note})
+	}
+	base := s.jobToRow(job, names)
+	writeJSON(w, http.StatusOK, map[string]any{"job": map[string]any{
+		"id": base.ID, "githubJobId": base.GithubJobID, "repo": base.Repo, "runId": base.RunID,
+		"jobName": base.JobName, "profile": base.Profile, "state": base.State, "note": base.Note,
+		"backend": base.Backend, "runnerName": base.RunnerName, "conclusion": base.Conclusion,
+		"cacheMode": base.CacheMode, "cacheHit": base.CacheHit, "queuedAt": base.QueuedAt,
+		"startedAt": base.StartedAt, "finishedAt": base.FinishedAt, "htmlUrl": base.HtmlUrl,
+		"labels":       labels,
+		"backendId":    job.BackendID,
+		"headBranch":   job.HeadBranch,
+		"event":        job.Event,
+		"forkFullName": job.ForkFullName,
+		"attempts":     job.Attempts,
+		"instance":     instance,
+		"events":       evRows,
+	}})
+}
+
+// ---- router ----
+
+type routeRow struct {
+	ID                  int64          `json:"id"`
+	Position            int64          `json:"position"`
+	MatchRepo           string         `json:"matchRepo"`
+	MatchVisibility     string         `json:"matchVisibility"`
+	MatchProfile        string         `json:"matchProfile"`
+	Backends            []routeBackend `json:"backends"`
+	OverflowWaitSeconds int64          `json:"overflowWaitSeconds"`
+}
+
+func (s *Server) routeToRow(rt dbgen.Route) routeRow {
+	return routeRow{
+		ID: rt.ID, Position: rt.Position, MatchRepo: rt.MatchRepo,
+		MatchVisibility: rt.MatchVisibility, MatchProfile: rt.MatchProfile,
+		Backends: parseRouteBackends(rt.BackendsJson), OverflowWaitSeconds: rt.OverflowWaitSeconds,
+	}
+}
+
+func (s *Server) handleV1Routes(w http.ResponseWriter, r *http.Request) {
+	q := dbgen.New(s.DB)
+	routes, err := q.ListRoutes(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	rows := make([]routeRow, 0, len(routes))
+	for _, rt := range routes {
+		rows = append(rows, s.routeToRow(rt))
+	}
+	// Backend briefs for the editor's selects.
+	brief := []map[string]any{}
+	backends, _ := q.ListBackends(r.Context())
+	for _, b := range backends {
+		brief = append(brief, map[string]any{
+			"id": b.ID, "name": b.Name, "kind": b.Kind, "arch": b.Arch, "slots": b.Slots,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routes": rows, "backends": brief})
+}
+
+type routeBody struct {
+	MatchRepo           string         `json:"matchRepo"`
+	MatchVisibility     string         `json:"matchVisibility"`
+	MatchProfile        string         `json:"matchProfile"`
+	Backends            []routeBackend `json:"backends"`
+	OverflowWaitSeconds int64          `json:"overflowWaitSeconds"`
+}
+
+func (in routeBody) validate() error {
+	if in.MatchVisibility != "" && in.MatchVisibility != "public" && in.MatchVisibility != "private" {
+		return errors.New("visibility must be public, private or empty")
+	}
+	if in.MatchRepo != "" && strings.ContainsAny(in.MatchRepo, " \t'\"") {
+		return errors.New("repository match must be owner/name, owner/* or empty")
+	}
+	if len(in.Backends) == 0 {
+		return errors.New("a rule needs at least one backend")
+	}
+	if in.OverflowWaitSeconds < 0 || in.OverflowWaitSeconds > 3600 {
+		return errors.New("overflow wait must be 0–3600 seconds")
+	}
+	return nil
+}
+
+func (s *Server) handleV1CreateRoute(w http.ResponseWriter, r *http.Request) {
+	var in routeBody
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := in.validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	q := dbgen.New(s.DB)
+	routes, err := q.ListRoutes(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	position := int64(len(routes))
+	backendsJSON, _ := json.Marshal(in.Backends)
+	res, err := q.CreateRoute(r.Context(), dbgen.CreateRouteParams{
+		Position: position, MatchRepo: in.MatchRepo, MatchVisibility: in.MatchVisibility,
+		MatchProfile: in.MatchProfile, BackendsJson: string(backendsJSON),
+		OverflowWaitSeconds: in.OverflowWaitSeconds,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	id, _ := res.LastInsertId()
+	rt, err := q.GetRoute(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "route.create", in.MatchRepo)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{"route": s.routeToRow(rt)})
+}
+
+func (s *Server) handleV1UpdateRoute(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad route id")
+		return
+	}
+	var in routeBody
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := in.validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	q := dbgen.New(s.DB)
+	backendsJSON, _ := json.Marshal(in.Backends)
+	if err := q.UpdateRoute(r.Context(), dbgen.UpdateRouteParams{
+		MatchRepo: in.MatchRepo, MatchVisibility: in.MatchVisibility, MatchProfile: in.MatchProfile,
+		BackendsJson: string(backendsJSON), OverflowWaitSeconds: in.OverflowWaitSeconds, ID: id,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	rt, err := q.GetRoute(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such route")
+		return
+	}
+	s.audit(r.Context(), "admin", "route.update", in.MatchRepo)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{"route": s.routeToRow(rt)})
+}
+
+func (s *Server) handleV1DeleteRoute(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad route id")
+		return
+	}
+	q := dbgen.New(s.DB)
+	if err := q.DeleteRoute(r.Context(), id); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.renumberRoutes(r.Context())
+	s.audit(r.Context(), "admin", "route.delete", "")
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (s *Server) handleV1MoveRoute(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad route id")
+		return
+	}
+	var body struct {
+		Direction string `json:"direction"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Direction != "up" && body.Direction != "down" {
+		writeErr(w, http.StatusBadRequest, "direction must be up or down")
+		return
+	}
+	q := dbgen.New(s.DB)
+	routes, err := q.ListRoutes(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	idx := -1
+	for i, rt := range routes {
+		if rt.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		writeErr(w, http.StatusNotFound, "no such route")
+		return
+	}
+	swap := idx - 1
+	if body.Direction == "down" {
+		swap = idx + 1
+	}
+	if swap < 0 || swap >= len(routes) {
+		writeJSON(w, http.StatusOK, s.allRoutes(q, r))
+		return
+	}
+	routes[idx], routes[swap] = routes[swap], routes[idx]
+	for i, rt := range routes {
+		_ = q.SetRoutePosition(r.Context(), dbgen.SetRoutePositionParams{Position: int64(i), ID: rt.ID})
+	}
+	s.audit(r.Context(), "admin", "route.move", body.Direction)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, s.allRoutes(q, r))
+}
+
+func (s *Server) allRoutes(q *dbgen.Queries, r *http.Request) map[string]any {
+	routes, err := q.ListRoutes(r.Context())
+	if err != nil {
+		return map[string]any{"routes": []routeRow{}}
+	}
+	rows := make([]routeRow, 0, len(routes))
+	for _, rt := range routes {
+		rows = append(rows, s.routeToRow(rt))
+	}
+	return map[string]any{"routes": rows}
+}
+
+// renumberRoutes keeps positions dense (0..n-1) after deletes.
+func (s *Server) renumberRoutes(ctx context.Context) {
+	q := dbgen.New(s.DB)
+	routes, err := q.ListRoutes(ctx)
+	if err != nil {
+		return
+	}
+	for i, rt := range routes {
+		if rt.Position != int64(i) {
+			_ = q.SetRoutePosition(ctx, dbgen.SetRoutePositionParams{Position: int64(i), ID: rt.ID})
+		}
+	}
+}
+
+// ---- backends ----
+
+func (s *Server) handleV1Backends(w http.ResponseWriter, r *http.Request) {
+	q := dbgen.New(s.DB)
+	rows, err := q.ListBackends(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	instances, _ := q.ListInstances(r.Context())
+	inUse := map[int64]int64{}
+	for _, inst := range instances {
+		inUse[inst.BackendID]++
+	}
+	agents, _ := q.ListAgents(r.Context())
+	out := make([]map[string]any, 0, len(rows))
+	for _, b := range rows {
+		agentList := []map[string]any{}
+		if b.Kind == "agent" {
+			for _, a := range agents {
+				if a.BackendID != b.ID {
+					continue
+				}
+				agentList = append(agentList, map[string]any{
+					"id": a.ID, "name": a.Name, "online": a.Online != 0,
+					"lastSeenAt": a.LastSeenAt, "slots": a.Slots, "inUse": inUse[b.ID],
+					"version": a.Version, "vmTool": a.VmTool,
+				})
+			}
+		}
+		out = append(out, map[string]any{
+			"id": b.ID, "kind": b.Kind, "name": b.Name, "enabled": b.Enabled != 0,
+			"slots": b.Slots, "arch": b.Arch,
+			"health":        map[string]any{"state": b.HealthState, "note": b.HealthNote},
+			"inUse":         inUse[b.ID],
+			"spendCapCents": b.SpendCapCents, "spendCents": b.SpendCents,
+			"agents":   agentList,
+			"hasToken": b.SealedToken != nil && *b.SealedToken != "",
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"backends": out})
+}
+
+type backendInput struct {
+	Name          string `json:"name"`
+	Kind          string `json:"kind"`
+	Slots         *int64 `json:"slots"`
+	Arch          string `json:"arch"`
+	SpendCapCents *int64 `json:"spendCapCents"`
+	Token         string `json:"token"`
+	Enabled       *bool  `json:"enabled"`
+}
+
+func (s *Server) handleV1CreateBackend(w http.ResponseWriter, r *http.Request) {
+	var in backendInput
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || len(in.Name) > 60 {
+		writeErr(w, http.StatusBadRequest, "name is required (max 60 chars)")
+		return
+	}
+	if in.Kind != "exedev" && in.Kind != "agent" {
+		writeErr(w, http.StatusBadRequest, "kind must be exedev or agent")
+		return
+	}
+	if in.Arch == "" {
+		in.Arch = "either"
+	}
+	if in.Arch != "arm64" && in.Arch != "amd64" && in.Arch != "either" {
+		writeErr(w, http.StatusBadRequest, "arch must be arm64, amd64 or either")
+		return
+	}
+	slots := int64(2)
+	if in.Slots != nil && *in.Slots > 0 {
+		slots = *in.Slots
+	}
+	var spendCap int64
+	if in.SpendCapCents != nil && *in.SpendCapCents >= 0 {
+		spendCap = *in.SpendCapCents
+	}
+	var sealed *string
+	if in.Kind == "exedev" {
+		if in.Token == "" {
+			writeErr(w, http.StatusBadRequest, "an exe.dev API token is required (ssh exe.dev ssh-key generate-api-key --cmds=new,ls,ssh,rm --tag=tiny-ci)")
+			return
+		}
+		enc, err := encryptSecret([]byte(in.Token))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sealed = &enc
+	}
+	q := dbgen.New(s.DB)
+	res, err := q.CreateBackend(r.Context(), dbgen.CreateBackendParams{
+		Kind: in.Kind, Name: in.Name, Slots: slots, Arch: in.Arch,
+		SpendCapCents: spendCap, SealedToken: sealed,
+	})
+	if err != nil {
+		writeErr(w, http.StatusConflict, "a backend with that name exists")
+		return
+	}
+	id, _ := res.LastInsertId()
+	s.audit(r.Context(), "admin", "backend.create", in.Name)
+	_ = s.scheduler.reloadBackends()
+	s.scheduler.wakeNow()
+
+	var joinCode string
+	if in.Kind == "agent" {
+		code, err := s.createJoinCode(r.Context(), id)
+		if err == nil {
+			joinCode = code
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"backendId": id, "joinCode": joinCode})
+}
+
+// createJoinCode mints a single-use agent join code (15 minutes).
+func (s *Server) createJoinCode(ctx context.Context, backendID int64) (string, error) {
+	code, err := randomToken("join")
+	if err != nil {
+		return "", err
+	}
+	err = dbgen.New(s.DB).CreateJoinCode(ctx, dbgen.CreateJoinCodeParams{
+		CodeHash: hashToken(code), BackendID: backendID, ExpiresAt: time.Now().Add(15 * time.Minute),
+	})
+	if err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad backend id")
+		return
+	}
+	var in backendInput
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	q := dbgen.New(s.DB)
+	b, err := q.GetBackend(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such backend")
+		return
+	}
+	if in.Name != "" {
+		b.Name = strings.TrimSpace(in.Name)
+	}
+	if in.Slots != nil && *in.Slots > 0 {
+		b.Slots = *in.Slots
+	}
+	if in.Arch != "" {
+		if in.Arch != "arm64" && in.Arch != "amd64" && in.Arch != "either" {
+			writeErr(w, http.StatusBadRequest, "arch must be arm64, amd64 or either")
+			return
+		}
+		b.Arch = in.Arch
+	}
+	if in.SpendCapCents != nil && *in.SpendCapCents >= 0 {
+		b.SpendCapCents = *in.SpendCapCents
+	}
+	enabled := b.Enabled
+	if in.Enabled != nil {
+		if *in.Enabled {
+			enabled = 1
+		} else {
+			enabled = 0
+		}
+	}
+	if err := q.UpdateBackend(r.Context(), dbgen.UpdateBackendParams{
+		Name: b.Name, Enabled: enabled, Slots: b.Slots, Arch: b.Arch,
+		SpendCapCents: b.SpendCapCents, ID: b.ID,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if in.Token != "" && b.Kind == "exedev" {
+		enc, err := encryptSecret([]byte(in.Token))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := q.SetBackendToken(r.Context(), dbgen.SetBackendTokenParams{SealedToken: &enc, ID: b.ID}); err != nil {
+			writeErr(w, http.StatusInternalServerError, "db error")
+			return
+		}
+		// A new token deserves a clean slate.
+		_ = q.SetBackendHealth(r.Context(), dbgen.SetBackendHealthParams{HealthState: "ok", ID: b.ID})
+	}
+	s.audit(r.Context(), "admin", "backend.update", b.Name)
+	_ = s.scheduler.reloadBackends()
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleV1DeleteBackend(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad backend id")
+		return
+	}
+	q := dbgen.New(s.DB)
+	// Refuse while instances are live on it.
+	instances, _ := q.ListLiveInstancesByBackend(r.Context(), id)
+	if len(instances) > 0 {
+		writeErr(w, http.StatusConflict, fmt.Sprintf("%d VMs are still live on this backend", len(instances)))
+		return
+	}
+	b, err := q.GetBackend(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such backend")
+		return
+	}
+	if err := q.DeleteBackend(r.Context(), id); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "backend.delete", b.Name)
+	_ = s.scheduler.reloadBackends()
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (s *Server) handleV1JoinCode(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad backend id")
+		return
+	}
+	b, err := dbgen.New(s.DB).GetBackend(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such backend")
+		return
+	}
+	if b.Kind != "agent" {
+		writeErr(w, http.StatusBadRequest, "join codes exist for Mac backends only")
+		return
+	}
+	code, err := s.createJoinCode(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"code": code})
+}
+
+// ---- profiles ----
+
+func (s *Server) handleV1Profiles(w http.ResponseWriter, r *http.Request) {
+	rows, err := dbgen.New(s.DB).ListProfiles(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, p := range rows {
+		out = append(out, map[string]any{
+			"name": p.Name, "description": p.Description, "arch": p.Arch,
+			"cpu": p.Cpu, "memoryMb": p.MemoryMb, "diskGb": p.DiskGb,
+			"maxJobMinutes": p.MaxJobMinutes, "image": p.Image,
+			"runnerVersion": p.RunnerVersion, "builtAt": p.BuiltAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"profiles": out})
+}
+
+type profileInput struct {
+	Name          string `json:"name"`
+	Description   string `json:"description"`
+	Arch          string `json:"arch"`
+	CPU           *int64 `json:"cpu"`
+	MemoryMB      *int64 `json:"memoryMb"`
+	DiskGB        *int64 `json:"diskGb"`
+	MaxJobMinutes *int64 `json:"maxJobMinutes"`
+	Image         string `json:"image"`
+}
+
+func (p profileInput) validate() error {
+	if p.Arch != "" && p.Arch != "arm64" && p.Arch != "amd64" && p.Arch != "either" {
+		return errors.New("arch must be arm64, amd64 or either")
+	}
+	if p.CPU != nil && (*p.CPU < 1 || *p.CPU > 32) {
+		return errors.New("cpu must be 1–32")
+	}
+	if p.MemoryMB != nil && (*p.MemoryMB < 512 || *p.MemoryMB > 131072) {
+		return errors.New("memory must be 512 MB – 128 GB")
+	}
+	if p.DiskGB != nil && (*p.DiskGB < 5 || *p.DiskGB > 512) {
+		return errors.New("disk must be 5–512 GB")
+	}
+	if p.MaxJobMinutes != nil && (*p.MaxJobMinutes < 5 || *p.MaxJobMinutes > 360) {
+		return errors.New("max job time must be 5–360 minutes (GitHub's ceiling is 6h)")
+	}
+	return nil
+}
+
+func (s *Server) handleV1CreateProfile(w http.ResponseWriter, r *http.Request) {
+	var in profileInput
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := in.validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(in.Name))
+	name = strings.TrimPrefix(strings.TrimPrefix(name, "tiny-ci-"), "tiny-ci")
+	if name == "" || !validProfileName(name) {
+		writeErr(w, http.StatusBadRequest, "profile name must be letters, digits and dashes (it becomes runs-on: tiny-ci-<name>)")
+		return
+	}
+	cpu, mem, disk, max := orDefault(in.CPU, 4), orDefault(in.MemoryMB, 8192), orDefault(in.DiskGB, 20), orDefault(in.MaxJobMinutes, 60)
+	arch := in.Arch
+	if arch == "" {
+		arch = "either"
+	}
+	q := dbgen.New(s.DB)
+	if _, err := q.UpsertProfile(r.Context(), dbgen.UpsertProfileParams{
+		Name: name, Description: in.Description, Arch: arch, Cpu: cpu, MemoryMb: mem,
+		DiskGb: disk, MaxJobMinutes: max, Image: in.Image,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "profile.create", name)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{"name": name})
+}
+
+func validProfileName(name string) bool {
+	if len(name) > 40 || name == "" {
+		return false
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func orDefault(v *int64, def int64) int64 {
+	if v != nil && *v > 0 {
+		return *v
+	}
+	return def
+}
+
+func (s *Server) handleV1UpdateProfile(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var in profileInput
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := in.validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	q := dbgen.New(s.DB)
+	p, err := q.GetProfile(r.Context(), name)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such profile")
+		return
+	}
+	if in.Description != "" {
+		p.Description = in.Description
+	}
+	if in.Arch != "" {
+		p.Arch = in.Arch
+	}
+	if in.CPU != nil {
+		p.Cpu = *in.CPU
+	}
+	if in.MemoryMB != nil {
+		p.MemoryMb = *in.MemoryMB
+	}
+	if in.DiskGB != nil {
+		p.DiskGb = *in.DiskGB
+	}
+	if in.MaxJobMinutes != nil {
+		p.MaxJobMinutes = *in.MaxJobMinutes
+	}
+	if in.Image != "" {
+		p.Image = in.Image
+	}
+	if _, err := q.UpsertProfile(r.Context(), dbgen.UpsertProfileParams{
+		Name: p.Name, Description: p.Description, Arch: p.Arch, Cpu: p.Cpu,
+		MemoryMb: p.MemoryMb, DiskGb: p.DiskGb, MaxJobMinutes: p.MaxJobMinutes, Image: p.Image,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "profile.update", name)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleV1DeleteProfile(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if name == "default" {
+		writeErr(w, http.StatusBadRequest, "the default profile backs runs-on: tiny-ci; it cannot be deleted")
+		return
+	}
+	if err := dbgen.New(s.DB).DeleteProfile(r.Context(), name); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "profile.delete", name)
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+// ---- caches ----
+
+func (s *Server) handleV1Caches(w http.ResponseWriter, r *http.Request) {
+	rows, err := dbgen.New(s.DB).ListCaches(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	backends := s.backendNames(r.Context())
+	out := make([]map[string]any, 0, len(rows))
+	for _, c := range rows {
+		out = append(out, map[string]any{
+			"repoId": c.RepoID, "repo": c.FullName, "backendId": c.BackendID,
+			"backend": backends[c.BackendID], "location": c.Location,
+			"sizeBytes": c.SizeBytes, "hits": c.Hits, "misses": c.Misses,
+			"lastWriteAt": c.LastWriteAt, "lastUseAt": c.LastUseAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"caches": out})
+}
+
+func (s *Server) handleV1DeleteCache(w http.ResponseWriter, r *http.Request) {
+	repoID, err1 := strconv.ParseInt(r.PathValue("repoId"), 10, 64)
+	backendID, err2 := strconv.ParseInt(r.PathValue("backendId"), 10, 64)
+	if err1 != nil || err2 != nil {
+		writeErr(w, http.StatusBadRequest, "bad cache id")
+		return
+	}
+	// Phase 3 will also delete the data (APFS dir / object archive).
+	if err := dbgen.New(s.DB).DeleteCache(r.Context(), dbgen.DeleteCacheParams{
+		RepoID: repoID, BackendID: backendID,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "cache.clear", fmt.Sprintf("repo %d backend %d", repoID, backendID))
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+// ---- repositories ----
+
+func (s *Server) handleV1Repos(w http.ResponseWriter, r *http.Request) {
+	rows, err := dbgen.New(s.DB).ListRepos(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, rp := range rows {
+		out = append(out, s.repoToJSON(rp))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repos": out})
+}
+
+func (s *Server) repoToJSON(rp dbgen.Repo) map[string]any {
+	var branches, profiles []string
+	_ = json.Unmarshal([]byte(rp.CacheWriteBranches), &branches)
+	_ = json.Unmarshal([]byte(rp.AllowedProfiles), &profiles)
+	if branches == nil {
+		branches = []string{}
+	}
+	if profiles == nil {
+		profiles = []string{}
+	}
+	return map[string]any{
+		"id": rp.ID, "fullName": rp.FullName, "visibility": rp.Visibility,
+		"forkPolicy": rp.ForkPolicy, "allowHost": rp.AllowHost != 0,
+		"cacheWriteBranches": branches, "allowedProfiles": profiles,
+		"concurrencyLimit": rp.ConcurrencyLimit, "defaultBranch": rp.DefaultBranch,
+		"updatedAt": rp.UpdatedAt,
+	}
+}
+
+func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad repo id")
+		return
+	}
+	var in struct {
+		ForkPolicy         *string  `json:"forkPolicy"`
+		AllowHost          *bool    `json:"allowHost"`
+		CacheWriteBranches []string `json:"cacheWriteBranches"`
+		AllowedProfiles    []string `json:"allowedProfiles"`
+		ConcurrencyLimit   *int64   `json:"concurrencyLimit"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	q := dbgen.New(s.DB)
+	rp, err := q.GetRepo(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such repository")
+		return
+	}
+	if in.ForkPolicy != nil {
+		switch *in.ForkPolicy {
+		case "sandbox", "refuse", "allow":
+			rp.ForkPolicy = *in.ForkPolicy
+		default:
+			writeErr(w, http.StatusBadRequest, "fork policy must be sandbox, refuse or allow")
+			return
+		}
+	}
+	allowHost := rp.AllowHost
+	if in.AllowHost != nil {
+		if *in.AllowHost {
+			allowHost = 1
+		} else {
+			allowHost = 0
+		}
+	}
+	if in.CacheWriteBranches != nil {
+		raw, _ := json.Marshal(in.CacheWriteBranches)
+		rp.CacheWriteBranches = string(raw)
+	}
+	if in.AllowedProfiles != nil {
+		raw, _ := json.Marshal(in.AllowedProfiles)
+		rp.AllowedProfiles = string(raw)
+	}
+	if in.ConcurrencyLimit != nil && *in.ConcurrencyLimit >= 0 {
+		rp.ConcurrencyLimit = *in.ConcurrencyLimit
+	}
+	if err := q.UpdateRepoSettings(r.Context(), dbgen.UpdateRepoSettingsParams{
+		ForkPolicy: rp.ForkPolicy, AllowHost: allowHost,
+		CacheWriteBranches: rp.CacheWriteBranches, AllowedProfiles: rp.AllowedProfiles,
+		ConcurrencyLimit: rp.ConcurrencyLimit, ID: rp.ID,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "repo.update", rp.FullName)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, s.repoToJSON(rp))
+}
+
+// ---- github status ----
+
+func (s *Server) handleV1GithubStatus(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{
+		"connected":  false,
+		"appId":      nil,
+		"slug":       "",
+		"installUrl": "",
+		"baseUrlOk":  true,
+	}
+	if _, err := s.githubBaseURL(); err != nil {
+		out["baseUrlOk"] = false
+		out["baseUrlProblem"] = err.Error()
+	}
+	if app, err := dbgen.New(s.DB).GetGithubApp(r.Context()); err == nil {
+		out["connected"] = true
+		out["appId"] = app.AppID
+		out["slug"] = app.Slug
+		out["installUrl"] = s.githubWeb + "/apps/" + app.Slug + "/installations/new"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": out})
+}

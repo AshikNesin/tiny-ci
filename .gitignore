@@ -1,0 +1,14 @@
+# Binaries and local state
+/tiny-ci
+db.sqlite3
+db.sqlite3-wal
+db.sqlite3-shm
+*.log
+
+# Build outputs (web/dist keeps only .gitkeep in git)
+web/dist/*
+!web/dist/.gitkeep
+
+# Scratch
+.amp/
+/tmp/

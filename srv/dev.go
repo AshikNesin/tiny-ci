@@ -1,0 +1,513 @@
+package srv
+
+// Demo mode (`tiny-ci serve -demo`): a fake GitHub API, a fake exe.dev
+// backend (per-job timers instead of VMs), a real in-process agent with
+// fake VMs connected through the real hub, and a simulator that feeds
+// signed webhooks through the real intake. Everything the dashboard shows
+// is produced by the real pipeline — just with no GitHub, no Mac and no
+// exe.dev behind it. Nothing in this file runs in production mode.
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	cryptorand "crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/ashiknesin/tiny-ci/agent"
+	"github.com/ashiknesin/tiny-ci/db/dbgen"
+)
+
+const (
+	demoWebhookSecret = "demo-webhook-secret"
+	demoAgentToken    = "tci_agent_demo0000000000000000000000000000"
+	demoAdminPassword = "demo-password"
+)
+
+// demoRepo is one repository the fake GitHub serves.
+type demoRepo struct {
+	ID            int64
+	Owner, Name   string
+	Visibility    string
+	DefaultBranch string
+}
+
+var demoRepos = []demoRepo{
+	{ID: 500001, Owner: "ashiknesin", Name: "tiny-ci", Visibility: "private", DefaultBranch: "main"},
+	{ID: 500002, Owner: "ashiknesin", Name: "release-hub", Visibility: "private", DefaultBranch: "main"},
+	{ID: 500003, Owner: "ashiknesin", Name: "playground", Visibility: "public", DefaultBranch: "main"},
+}
+
+// startDemo wires the fake GitHub, seeds the database, starts the
+// in-process agent and the job simulator.
+func (s *Server) startDemo() error {
+	// 1. Fake GitHub API (its key backs the sealed app credentials).
+	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
+	if err != nil {
+		return err
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	sealedKey, err := encryptSecret(pemBytes)
+	if err != nil {
+		return err
+	}
+	sealedWebhook, err := encryptSecret([]byte(demoWebhookSecret))
+	if err != nil {
+		return err
+	}
+	fakeGH := newFakeGithub()
+	s.githubAPI = fakeGH.URL
+	s.githubWeb = fakeGH.URL
+
+	// 2. Seed: the app, installation, repos, profiles, backends, routes,
+	// an agent and an admin password.
+	q := dbgen.New(s.DB)
+	if _, err := q.UpsertGithubApp(context.Background(), dbgen.UpsertGithubAppParams{
+		AppID: 99001, Slug: "tiny-ci-demo", PrivateKey: sealedKey, WebhookSecret: sealedWebhook,
+	}); err != nil {
+		return err
+	}
+	if _, err := q.UpsertInstallation(context.Background(), dbgen.UpsertInstallationParams{
+		ID: 900001, AccountLogin: "ashiknesin", AccountType: "User",
+	}); err != nil {
+		return err
+	}
+	for _, r := range demoRepos {
+		if _, err := q.UpsertRepo(context.Background(), dbgen.UpsertRepoParams{
+			ID: r.ID, InstallationID: 900001, FullName: r.Owner + "/" + r.Name,
+			Owner: r.Owner, Name: r.Name, Visibility: r.Visibility, DefaultBranch: r.DefaultBranch,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := seedDemoConfig(q); err != nil {
+		return err
+	}
+
+	// 3. The mux the demo talks to (the same routes Serve will mount).
+	mux := s.routes()
+	internal := httptest.NewServer(mux)
+
+	// 4. A real agent with fake VMs, connected through the real hub.
+	ag := agent.New(agent.Config{
+		Server: internal.URL, Token: demoAgentToken, Name: "mac-mini.local", Slots: 3,
+	}, agent.NewFakeManager())
+	go func() {
+		if err := ag.Run(context.Background()); err != nil {
+			slog.Warn("demo: agent stopped", "error", err)
+		}
+	}()
+
+	// 5. History + the simulator.
+	if err := seedDemoHistory(q); err != nil {
+		return err
+	}
+	go runDemoSimulator(s, mux, fakeGH)
+	slog.Info("demo mode: fake GitHub + fake VMs; sign in with password " + demoAdminPassword)
+	return nil
+}
+
+func seedDemoConfig(q *dbgen.Queries) error {
+	ctx := context.Background()
+	if hash, err := q.GetConfig(ctx, "admin_password_hash"); err != nil || hash == "" {
+		b, err := bcrypt.GenerateFromPassword([]byte(demoAdminPassword), bcrypt.DefaultCost)
+		if err != nil {
+			return err
+		}
+		if err := q.SetConfig(ctx, dbgen.SetConfigParams{Key: "admin_password_hash", Value: string(b), UpdatedAt: time.Now()}); err != nil {
+			return err
+		}
+	}
+	// Profiles.
+	profiles := []dbgen.UpsertProfileParams{
+		{Name: "default", Description: "Linux, either arch — fits most jobs", Arch: "either", Cpu: 4, MemoryMb: 8192, DiskGb: 20, MaxJobMinutes: 60, Image: "ghcr.io/ashiknesin/tinyci-runner:linux-either"},
+		{Name: "large", Description: "8 vCPU / 16 GB for heavy builds", Arch: "either", Cpu: 8, MemoryMb: 16384, DiskGb: 40, MaxJobMinutes: 90, Image: "ghcr.io/ashiknesin/tinyci-runner:linux-large"},
+		{Name: "arm64", Description: "arm64 native builds and multi-arch images", Arch: "arm64", Cpu: 4, MemoryMb: 8192, DiskGb: 20, MaxJobMinutes: 60, Image: "ghcr.io/ashiknesin/tinyci-runner:linux-arm64"},
+	}
+	for _, p := range profiles {
+		if _, err := q.UpsertProfile(ctx, p); err != nil {
+			return err
+		}
+	}
+	if rows, err := q.ListBackends(ctx); err == nil && len(rows) == 0 {
+		// Backends: an exe.dev sandbox + a Mac mini.
+		res, err := q.CreateBackend(ctx, dbgen.CreateBackendParams{
+			Kind: "exedev", Name: "exe.dev sandbox", Slots: 8, Arch: "either", SpendCapCents: 2000,
+			SealedToken: strPtr("plain:ZGVtby10b2tlbg=="),
+		})
+		if err != nil {
+			return err
+		}
+		exedevID, _ := res.LastInsertId()
+		res, err = q.CreateBackend(ctx, dbgen.CreateBackendParams{
+			Kind: "agent", Name: "Mac mini", Slots: 3, Arch: "arm64",
+		})
+		if err != nil {
+			return err
+		}
+		macID, _ := res.LastInsertId()
+		if _, err := q.CreateAgent(ctx, dbgen.CreateAgentParams{
+			BackendID: macID, Name: "mac-mini.local", TokenHash: hashToken(demoAgentToken),
+		}); err != nil {
+			return err
+		}
+		// The PRD §3 default rules: public → exe.dev; release-hub large →
+		// exe.dev; private → Mac first, overflow after 60 s.
+		rules := []struct {
+			position                  int64
+			repo, visibility, profile string
+			backends                  string
+			overflow                  int64
+		}{
+			{0, "", "public", "", fmt.Sprintf(`[{"backendId":%d,"slots":0}]`, exedevID), 0},
+			{1, "ashiknesin/release-hub", "private", "large", fmt.Sprintf(`[{"backendId":%d,"slots":0}]`, exedevID), 0},
+			{2, "", "private", "", fmt.Sprintf(`[{"backendId":%d,"slots":0},{"backendId":%d,"slots":0}]`, macID, exedevID), 60},
+		}
+		for _, rule := range rules {
+			if _, err := q.CreateRoute(ctx, dbgen.CreateRouteParams{
+				Position: rule.position, MatchRepo: rule.repo, MatchVisibility: rule.visibility,
+				MatchProfile: rule.profile, BackendsJson: rule.backends, OverflowWaitSeconds: rule.overflow,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// seedDemoHistory: a handful of finished jobs so the Jobs page is alive
+// immediately.
+func seedDemoHistory(q *dbgen.Queries) error {
+	ctx := context.Background()
+	history := []struct {
+		repo, profile, job, conclusion, backend string
+		minutesAgo                              int
+	}{
+		{"ashiknesin/tiny-ci", "default", "test", "success", "Mac mini", 14},
+		{"ashiknesin/tiny-ci", "default", "lint", "success", "Mac mini", 14},
+		{"ashiknesin/release-hub", "large", "build-web", "success", "exe.dev sandbox", 26},
+		{"ashiknesin/release-hub", "default", "test", "failure", "Mac mini", 41},
+		{"ashiknesin/playground", "default", "test", "success", "exe.dev sandbox", 55},
+		{"ashiknesin/playground", "default", "fork-pr", "success", "exe.dev sandbox", 70},
+	}
+	backends, _ := q.ListBackends(ctx)
+	byName := map[string]int64{}
+	for _, b := range backends {
+		byName[b.Name] = b.ID
+	}
+	repos, _ := q.ListRepos(ctx)
+	repoByName := map[string]dbgen.Repo{}
+	for _, r := range repos {
+		repoByName[r.FullName] = r
+	}
+	for i, h := range history {
+		repo := repoByName[h.repo]
+		queued := time.Now().Add(-time.Duration(h.minutesAgo) * time.Minute)
+		started := queued.Add(3 * time.Second)
+		finished := started.Add(time.Duration(20+i*9) * time.Second)
+		cleaned := finished.Add(2 * time.Second)
+		var hit int64 = 1
+		if i%3 == 0 {
+			hit = 0
+		}
+		name := "tci-8" + strconv.Itoa(i)
+		runnerID := int64(600000 + i)
+		res, err := q.InsertJob(ctx, dbgen.InsertJobParams{
+			GithubJobID: 800000 + int64(i), RepoID: repo.ID, FullName: h.repo,
+			RunID: 700000 + int64(i), RunAttempt: 1, JobName: h.job,
+			HtmlUrl: "https://github.com/" + h.repo + "/actions/runs/" + strconv.FormatInt(700000+int64(i), 10),
+			Labels:  `["tiny-ci"]`, Profile: h.profile, QueuedAt: &queued,
+		})
+		if err != nil {
+			return err
+		}
+		jobID, _ := res.LastInsertId()
+		bid := byName[h.backend]
+		instRes, instErr := q.InsertInstance(ctx, dbgen.InsertInstanceParams{BackendID: bid, ExternalID: name, JobID: &jobID})
+		if instErr != nil {
+			return instErr
+		}
+		instanceID, _ := instRes.LastInsertId()
+		if err := q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: name, ID: instanceID}); err != nil {
+			return err
+		}
+		if err := q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
+			InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID,
+			ProvisionedAt: &started, ID: jobID,
+		}); err != nil {
+			return err
+		}
+		if err := q.SetJobRunner(ctx, dbgen.SetJobRunnerParams{RunnerName: name, StartedAt: &started, ID: jobID}); err != nil {
+			return err
+		}
+		cacheMode := "read-write"
+		if h.repo == "ashiknesin/playground" {
+			cacheMode = "read-only"
+		}
+		if err := q.SetJobCacheMode(ctx, dbgen.SetJobCacheModeParams{CacheMode: cacheMode, ID: jobID}); err != nil {
+			return err
+		}
+		if err := q.SetJobCacheResult(ctx, dbgen.SetJobCacheResultParams{CacheHit: &hit, ID: jobID}); err != nil {
+			return err
+		}
+		if err := q.SetJobConclusion(ctx, dbgen.SetJobConclusionParams{Conclusion: h.conclusion, FinishedAt: &finished, ID: jobID}); err != nil {
+			return err
+		}
+		if err := q.SetJobCleaned(ctx, dbgen.SetJobCleanedParams{CleanedAt: &cleaned, Note: "job completed", ID: jobID}); err != nil {
+			return err
+		}
+		// The history is over: the VM is long gone.
+		if err := q.MarkInstanceDestroyed(ctx, dbgen.MarkInstanceDestroyedParams{DestroyedAt: &cleaned, ID: instanceID}); err != nil {
+			return err
+		}
+		if err := q.SetJobRunContext(ctx, dbgen.SetJobRunContextParams{
+			HeadBranch: "main", Event: "push", ID: jobID,
+		}); err != nil {
+			return err
+		}
+		_ = q.CreateCacheIfMissing(ctx, dbgen.CreateCacheIfMissingParams{RepoID: repo.ID, BackendID: bid, Location: "cache"})
+		_ = q.TouchCacheUse(ctx, dbgen.TouchCacheUseParams{Hits: 3, Misses: 1, LastUseAt: &finished, RepoID: repo.ID, BackendID: bid})
+		if h.conclusion == "success" {
+			_ = q.SetCacheWrite(ctx, dbgen.SetCacheWriteParams{
+				Location: "cache", SizeBytes: int64(400_000_000 + i*313_000_000),
+				LastWriteAt: &finished, RepoID: repo.ID, BackendID: bid,
+			})
+		}
+	}
+	return nil
+}
+
+func strPtr(s string) *string { return &s }
+
+func randInt(lo, hi int) int { return lo + rand.IntN(hi-lo) }
+
+// ---- the fake GitHub ----
+
+type fakeRun struct {
+	Event      string
+	HeadBranch string
+	HeadRepo   string
+}
+
+// fakeGithub serves the endpoints tiny-ci calls: installation tokens,
+// JIT runner config, runner deletion, run details, installation/repo
+// listings and webhook redelivery (empty).
+type fakeGithub struct {
+	*httptest.Server
+	mu   sync.Mutex
+	runs map[int64]fakeRun
+}
+
+func (f *fakeGithub) addRun(id int64, run fakeRun) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runs[id] = run
+}
+
+func (f *fakeGithub) run(id int64) fakeRun {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r, ok := f.runs[id]; ok {
+		return r
+	}
+	return fakeRun{Event: "push", HeadBranch: "main"}
+}
+
+func newFakeGithub() *fakeGithub {
+	f := &fakeGithub{runs: map[int64]fakeRun{}}
+	mux := http.NewServeMux()
+
+	handleJSON := func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
+
+	handleJSON("/app/installations/{id}/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+		writeFakeJSON(w, map[string]any{"token": "demo-installation-token", "expires_at": time.Now().Add(time.Hour)})
+	})
+	handleJSON("/repos/{owner}/{repo}/actions/runners/generate-jitconfig", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name string `json:"name"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		writeFakeJSON(w, map[string]any{
+			"runner":             map[string]any{"id": time.Now().UnixNano() % 900000, "name": body.Name},
+			"encoded_jit_config": "demo-jit-" + body.Name,
+			"expires_in":         3600,
+		})
+	})
+	mux.HandleFunc("/repos/{owner}/{repo}/actions/runners/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handleJSON("/repos/{owner}/{repo}/actions/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		run := f.run(id)
+		headRepo := r.PathValue("owner") + "/" + r.PathValue("repo")
+		if run.HeadRepo != "" {
+			headRepo = run.HeadRepo
+		}
+		writeFakeJSON(w, map[string]any{
+			"event":           run.Event,
+			"head_branch":     run.HeadBranch,
+			"head_repository": map[string]string{"full_name": headRepo},
+		})
+	})
+	handleJSON("/app/installations", func(w http.ResponseWriter, r *http.Request) {
+		writeFakeJSON(w, []map[string]any{{
+			"id": 900001, "account": map[string]string{"login": "ashiknesin", "type": "User"},
+		}})
+	})
+	handleJSON("/installation/repositories", func(w http.ResponseWriter, r *http.Request) {
+		repos := make([]map[string]any, 0, len(demoRepos))
+		for _, d := range demoRepos {
+			repos = append(repos, map[string]any{
+				"id": d.ID, "full_name": d.Owner + "/" + d.Name, "name": d.Name,
+				"owner":      map[string]string{"login": d.Owner},
+				"visibility": d.Visibility, "default_branch": d.DefaultBranch,
+			})
+		}
+		writeFakeJSON(w, map[string]any{"repositories": repos})
+	})
+	handleJSON("/app/hook/deliveries", func(w http.ResponseWriter, r *http.Request) {
+		writeFakeJSON(w, []map[string]any{})
+	})
+
+	f.Server = httptest.NewServer(mux)
+	return f
+}
+
+func writeFakeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// ---- the job simulator ----
+
+// runDemoSimulator feeds signed workflow_job webhooks through the real
+// intake, following each job through queued → in_progress → completed.
+func runDemoSimulator(s *Server, mux *http.ServeMux, gh *fakeGithub) {
+	time.Sleep(2 * time.Second) // let the agent connect and the hub settle
+	jobCounter := int64(900000)
+	jobNames := []string{"test", "lint", "build", "integration", "docs", "e2e"}
+	for {
+		for range 2 + rand.IntN(3) {
+			jobCounter++
+			go simulateJob(s, mux, gh, jobCounter, jobNames[rand.IntN(len(jobNames))])
+		}
+		time.Sleep(time.Duration(4+rand.IntN(6)) * time.Second)
+	}
+}
+
+func simulateJob(s *Server, mux *http.ServeMux, gh *fakeGithub, jobID int64, jobName string) {
+	repo := demoRepos[rand.IntN(len(demoRepos))]
+	fork := repo.Visibility == "public" && rand.IntN(4) == 0
+	branch := repo.DefaultBranch
+	if !fork && rand.IntN(4) == 0 {
+		branch = "feature-" + strconv.Itoa(rand.IntN(20))
+	}
+	labels := []string{"self-hosted", "linux", "tiny-ci"}
+	if rand.IntN(5) == 0 {
+		labels = append(labels, "tiny-ci-large")
+	}
+	runID := jobID - 800000
+	if fork {
+		gh.addRun(runID, fakeRun{Event: "pull_request", HeadBranch: branch, HeadRepo: "stranger/" + repo.Name})
+	} else {
+		gh.addRun(runID, fakeRun{Event: "push", HeadBranch: branch})
+	}
+
+	repoJSON := func() map[string]any {
+		return map[string]any{
+			"id": repo.ID, "full_name": repo.Owner + "/" + repo.Name, "name": repo.Name,
+			"owner":      map[string]string{"login": repo.Owner, "type": "User"},
+			"visibility": repo.Visibility, "default_branch": repo.DefaultBranch,
+		}
+	}
+	runURL := "https://github.com/" + repo.Owner + "/" + repo.Name + "/actions/runs/" + strconv.FormatInt(runID, 10)
+
+	// 1. queued
+	sendDemoWebhook(mux, "workflow_job", map[string]any{
+		"action": "queued",
+		"workflow_job": map[string]any{
+			"id": jobID, "run_id": runID, "run_attempt": 1, "name": jobName,
+			"html_url": runURL, "head_branch": branch, "status": "queued", "labels": labels,
+		},
+		"repository":   repoJSON(),
+		"installation": map[string]any{"id": 900001},
+	})
+
+	// 2. wait until the pipeline reaches runner_online (or a terminal state)
+	runnerName := ""
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		job, err := dbgen.New(s.DB).GetJobByGithubID(context.Background(), jobID)
+		if err == nil {
+			switch job.State {
+			case "runner_online", "running":
+				runnerName = job.RunnerName
+			case "refused", "failed":
+				return
+			}
+			if runnerName != "" {
+				break
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if runnerName == "" {
+		return
+	}
+
+	// 3. in_progress — GitHub naming the runner that took the job
+	sendDemoWebhook(mux, "workflow_job", map[string]any{
+		"action": "in_progress",
+		"workflow_job": map[string]any{
+			"id": jobID, "run_id": runID, "status": "in_progress", "labels": labels,
+			"runner_name": runnerName, "runner_id": 1,
+		},
+		"repository":   repoJSON(),
+		"installation": map[string]any{"id": 900001},
+	})
+
+	time.Sleep(time.Duration(3+rand.IntN(5)) * time.Second)
+
+	conclusion := "success"
+	if rand.IntN(6) == 0 {
+		conclusion = "failure"
+	}
+	// 4. completed
+	sendDemoWebhook(mux, "workflow_job", map[string]any{
+		"action": "completed",
+		"workflow_job": map[string]any{
+			"id": jobID, "run_id": runID, "status": "completed", "conclusion": conclusion,
+			"labels": labels, "runner_name": runnerName,
+		},
+		"repository":   repoJSON(),
+		"installation": map[string]any{"id": 900001},
+	})
+}
+
+// sendDemoWebhook signs and posts one webhook to the real intake.
+func sendDemoWebhook(mux *http.ServeMux, event string, payload map[string]any) {
+	body, _ := json.Marshal(payload)
+	mac := hmac.New(sha256.New, []byte(demoWebhookSecret))
+	mac.Write(body)
+	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Event", event)
+	req.Header.Set("X-GitHub-Delivery", fmt.Sprintf("demo-%d", time.Now().UnixNano()))
+	req.Header.Set("X-Hub-Signature-256", "sha256="+fmt.Sprintf("%x", mac.Sum(nil)))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+}
