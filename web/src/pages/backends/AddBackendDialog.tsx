@@ -1,0 +1,278 @@
+import { useState, type ReactNode } from "react";
+import { Loader2, Plus, Server, Terminal } from "lucide-react";
+import { Controller, useFormContext } from "react-hook-form";
+import { z } from "zod";
+import { Button } from "@groot/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@groot/ui/dialog";
+import { Form, FormField } from "@groot/ui/form";
+import { Input } from "@groot/ui/input";
+import { Label } from "@groot/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@groot/ui/select";
+import { Text, monoClass } from "@groot/ui/typography";
+import { cn } from "@groot/ui/lib/utils";
+import { useAction } from "@groot/shell/lib/feedback";
+import { keys, tinyCi } from "@/lib/tinyCi";
+import { CopyButton } from "@/components/copy";
+
+const schema = z
+  .object({
+    kind: z.enum(["exedev", "agent"]),
+    name: z.string().min(1, "Give the backend a name"),
+    slots: z.coerce.number().int().min(1, "At least one slot").max(64, "Too many slots"),
+    arch: z.enum(["either", "arm64", "amd64"]),
+    spendCapDollars: z.coerce.number().min(0, "Cannot be negative"),
+    token: z.string(),
+  })
+  .superRefine((v, ctx) => {
+    if (v.kind === "exedev" && !v.token.trim()) {
+      ctx.addIssue({ code: "custom", path: ["token"], message: "Paste your exe.dev API token" });
+    }
+  });
+
+type FormValues = z.infer<typeof schema>;
+
+function KindSelect() {
+  const { control, watch } = useFormContext<FormValues>();
+  const kind = watch("kind");
+  return (
+    <Controller
+      control={control}
+      name="kind"
+      render={({ field }) => (
+        <div className="space-y-2">
+          <Label htmlFor="backend-kind">Kind</Label>
+          <Select value={field.value} onValueChange={field.onChange}>
+            <SelectTrigger id="backend-kind" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="exedev">exe.dev sandbox</SelectItem>
+              <SelectItem value="agent">Mac mini</SelectItem>
+            </SelectContent>
+          </Select>
+          <Text variant="meta" className="block">
+            {kind === "exedev"
+              ? "Fresh VMs created through exe.dev's API, billed by the second."
+              : "A Mac running tiny-ci agent; it dials out, no inbound ports."}
+          </Text>
+        </div>
+      )}
+    />
+  );
+}
+
+function ArchSelect() {
+  const { control } = useFormContext<FormValues>();
+  return (
+    <Controller
+      control={control}
+      name="arch"
+      render={({ field }) => (
+        <div className="space-y-2">
+          <Label htmlFor="backend-arch">Architecture</Label>
+          <Select value={field.value} onValueChange={field.onChange}>
+            <SelectTrigger id="backend-arch" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="either">Either — overflow freely</SelectItem>
+              <SelectItem value="arm64">arm64</SelectItem>
+              <SelectItem value="amd64">amd64</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+    />
+  );
+}
+
+/** exe.dev token, only shown for an exe.dev backend. */
+function TokenField() {
+  const { control, watch } = useFormContext<FormValues>();
+  const kind = watch("kind");
+  if (kind !== "exedev") return null;
+  return (
+    <Controller
+      control={control}
+      name="token"
+      render={({ field, fieldState }) => (
+        <div className="space-y-2">
+          <Label htmlFor="backend-token">exe.dev API token</Label>
+          <Input
+            id="backend-token"
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="exd_…"
+            className="font-mono"
+            value={field.value}
+            onChange={field.onChange}
+            aria-invalid={fieldState.invalid}
+          />
+          <Text variant="meta" className="block">
+            Scoped to creating and destroying VMs. Stored sealed.
+          </Text>
+          {fieldState.error ? (
+            <p className="text-xs text-destructive">{fieldState.error.message}</p>
+          ) : null}
+        </div>
+      )}
+    />
+  );
+}
+
+/** The join command an agent backend is onboarded with. */
+export function JoinCommand({ code, className }: { code: string; className?: string }) {
+  const command = `tiny-ci agent join ${code}`;
+  return (
+    <div className={className}>
+      <div className="flex items-center gap-2 rounded-xl bg-muted/50 p-3">
+        <Terminal className="size-4 shrink-0 text-muted-foreground" />
+        <code className={cn(monoClass, "break-all")}>{command}</code>
+        <CopyButton text={command} what="Join command" label="Copy join command" className="ml-auto" />
+      </div>
+      <Text variant="meta" className="mt-1.5 block">
+        Run this once on the Mac. It installs a launchd service under a dedicated user and the
+        machine appears here when it connects.
+      </Text>
+    </div>
+  );
+}
+
+const DEFAULTS: FormValues = {
+  kind: "exedev",
+  name: "",
+  slots: 3,
+  arch: "either",
+  spendCapDollars: 0,
+  token: "",
+};
+
+/**
+ * Add a backend. An agent backend ends on a join code: the dialog switches to
+ * showing the command to run on the Mac instead of just closing.
+ */
+export function AddBackendDialog({ trigger }: { trigger?: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [joinCode, setJoinCode] = useState<string | null>(null);
+
+  const create = useAction(
+    (v: { kind: "exedev" | "agent"; name: string; slots: number; arch: "either" | "arm64" | "amd64"; spendCapCents: number; token?: string }) =>
+      tinyCi.createBackend({
+        name: v.name,
+        kind: v.kind,
+        slots: v.slots,
+        arch: v.arch,
+        spendCapCents: v.spendCapCents,
+        token: v.token || undefined,
+      }),
+    {
+      success: (_, v) =>
+        v.kind === "agent"
+          ? {
+              title: "Mac backend added",
+              description: "Run the join command on the Mac to connect it.",
+            }
+          : { title: "exe.dev backend added", description: `${v.name} is ready to run jobs.` },
+      errorTitle: "Could not add the backend",
+      fallback: "Unable to add the backend",
+      invalidate: [keys.backends, keys.router],
+      onSuccess: (res, v) => {
+        if (v.kind === "agent" && res.joinCode) setJoinCode(res.joinCode);
+        else setOpen(false);
+      },
+    },
+  );
+
+  const onOpenChange = (next: boolean) => {
+    setOpen(next);
+    if (!next) setJoinCode(null);
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogTrigger asChild>
+        {trigger ?? (
+          <Button>
+            <Plus />
+            Add backend
+          </Button>
+        )}
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Server className="size-4" /> Add backend
+          </DialogTitle>
+          <DialogDescription>
+            A place tiny-ci can boot job VMs: an exe.dev account or a Mac running the agent.
+          </DialogDescription>
+        </DialogHeader>
+
+        {joinCode ? (
+          <div className="space-y-4">
+            <Text className="block">
+              Backend created. Run this on the Mac to connect it:
+            </Text>
+            <JoinCommand code={joinCode} />
+            <Button className="w-full" size="lg" onClick={() => onOpenChange(false)}>
+              Done
+            </Button>
+          </div>
+        ) : (
+          <Form
+            schema={schema}
+            defaultValues={DEFAULTS}
+            onSubmit={async (v) => {
+              await create.run({
+                kind: v.kind,
+                name: v.name.trim(),
+                slots: v.slots,
+                arch: v.arch,
+                spendCapCents: Math.round(v.spendCapDollars * 100),
+                token: v.token.trim() || undefined,
+              });
+            }}
+            className="space-y-4"
+          >
+            <KindSelect />
+            <FormField name="name" label="Name">
+              <Input placeholder="mac-mini" autoFocus autoComplete="off" spellCheck={false} />
+            </FormField>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <FormField name="slots" label="Slots" hint="Concurrent job VMs.">
+                <Input type="number" min={1} max={64} />
+              </FormField>
+              <ArchSelect />
+            </div>
+            <FormField
+              name="spendCapDollars"
+              label="Spend cap (USD / month)"
+              hint="0 = no cap. When the cap is reached the backend is skipped."
+            >
+              <Input type="number" min={0} step="1" placeholder="50" />
+            </FormField>
+            <TokenField />
+            <Button type="submit" size="lg" className="w-full" disabled={create.isPending}>
+              {create.isPending ? <Loader2 className="animate-spin" /> : <Plus />}
+              {create.isPending ? "Adding…" : "Add backend"}
+            </Button>
+          </Form>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
