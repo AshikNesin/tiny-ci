@@ -1,0 +1,112 @@
+# tiny-ci
+
+**Your own GitHub Actions runners, one fresh machine per job.**
+
+tiny-ci is a single Go app. It receives GitHub Actions jobs through a
+GitHub App, decides where each one runs (your Mac mini or an [exe.dev](https://exe.dev)
+sandbox), starts a brand-new VM for it, and deletes that VM when the job
+ends. `runs-on: tiny-ci` is the whole integration. The design document is
+[PRD.md](PRD.md).
+
+```
+jobs:
+  test:
+    runs-on: tiny-ci            # default profile: Linux, 4 vCPU, 8 GB
+    steps:
+      - uses: actions/checkout@v4
+      - run: go test ./...
+```
+
+## What is implemented
+
+| Area | Status |
+|---|---|
+| Webhook intake (HMAC verify, delivery dedupe) | ✅ |
+| GitHub App via the manifest flow, key + webhook secret sealed at rest | ✅ |
+| Repo-level JIT runners, one-job credentials, runner record cleanup | ✅ |
+| Job state machine with SQLite persistence, restart recovery | ✅ |
+| Router: ordered rules, overflow wait, per-rule slots, arch, spend caps | ✅ |
+| exe.dev backend client (create/start/destroy/list by tag) | ✅ code, ⏳ needs the spike |
+| Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ⏳ `container` CLI needs a Mac |
+| Fork PR policy, cache trust rule, public-repo placement (SEC-1) | ✅ |
+| Dashboard: Jobs / Router / Backends / Profiles / Caches / Repositories | ✅ |
+| Missed-webhook redelivery (GH-4), installation/repo resync | ✅ |
+| Warm-image builds, cache data plane (APFS clones / S3 archives) | 🚧 phase 3 (PRD milestones) |
+| Real GitHub / exe.dev / macOS end-to-end | 🚧 phase-0 spike (see "What is not verified") |
+
+Everything in the ✅ rows is covered by tests that drive the real
+pipeline — webhooks in, VMs created and destroyed — with a fake GitHub, a
+fake exe.dev and a fake Mac (`go test ./...`).
+
+## Quick start (demo, no GitHub needed)
+
+```
+make demo          # or: ./tiny-ci serve -demo -listen :9700
+```
+
+Opens a dashboard at <http://localhost:9700> animated by the **real**
+pipeline — signed webhooks, routing, JIT minting against a fake GitHub,
+provisioning through a real in-process agent with fake VMs, teardown —
+just without GitHub, a Mac or exe.dev behind it. Sign in with
+`demo-password`.
+
+## For real
+
+1. **Deploy the control plane** — one binary or Docker image on any host
+   with a public HTTPS URL GitHub can reach:
+
+   ```
+   make build
+   TINY_CI_SECRET_KEY=<32-byte base64> ./tiny-ci serve \
+     -listen :9700 -db db.sqlite3 \
+     -base-url https://tiny-ci.example.com
+   ```
+
+   `TINY_CI_SECRET_KEY` (32 raw bytes, base64- or hex-encoded) seals the
+   GitHub App private key, the webhook secret and the exe.dev token at
+   rest. Without it, storing credentials is refused unless
+   `ALLOW_PLAINTEXT_CREDS=1` (development only).
+
+2. **Create and install the GitHub App** — Settings → GitHub → Connect.
+   tiny-ci registers its own app through GitHub's manifest flow; you pick
+   the repositories. Permissions requested: Metadata read, Actions read,
+   Administration read/write (repo-level runners need it — nothing on
+   contents, PRs, issues, secrets or workflows).
+
+3. **Add backends** — Backends page: paste a scoped exe.dev API token
+   (`ssh exe.dev ssh-key generate-api-key --cmds=new,ls,ssh,rm --tag=tiny-ci`),
+   or add a Mac and run the join command it shows you once:
+
+   ```
+   tiny-ci agent join <code> --server https://tiny-ci.example.com --install
+   ```
+
+4. **Set the route** — the Router page. The PRD §3 defaults are seeded:
+   public repos → exe.dev, private repos → Mac first with overflow to
+   exe.dev after 60 s.
+
+## Development
+
+```
+make build   # pnpm builds web/, go build embeds it
+make test    # go test ./... + web typecheck
+make dev     # Go on :9700 + Vite (HMR) on :5173
+```
+
+Needs Go 1.26+, Node 22+ and pnpm. See [docs/development.md](docs/development.md)
+for the code layout, the wire contract and the demo mode.
+
+## What is not verified (phase-0 spike, PRD §11)
+
+- **exe.dev**: the exact `new` / `ls --json` response shapes, VM copy
+  speed, and running a command in a fresh VM without waiting for SSH. The
+  client speaks the documented HTTPS API and its commands are unit-tested;
+  the spike confirms them against the real service.
+- **Apple `container`**: boot time, flags and cache mounting on a real
+  Mac. The agent's darwin VM manager is written but needs macOS 26 +
+  Apple silicon to run.
+- **GitHub**: JIT runner latency in practice. The fake GitHub used in
+  tests implements the endpoints tiny-ci calls.
+
+Everything above this section is integration-tested with fakes;
+everything in it needs an afternoon with the real services.
