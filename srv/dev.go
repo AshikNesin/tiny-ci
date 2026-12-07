@@ -15,6 +15,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -148,7 +149,7 @@ func (s *Server) startDemo() error {
 	}()
 
 	// 5. History + the simulator.
-	if err := seedDemoHistory(q); err != nil {
+	if err := seedDemoHistory(s.DB); err != nil {
 		return err
 	}
 	go runDemoSimulator(s, mux, fakeGH)
@@ -226,8 +227,10 @@ func seedDemoConfig(q *dbgen.Queries) error {
 
 // seedDemoHistory: a handful of finished jobs so the Jobs page is alive
 // immediately.
-func seedDemoHistory(q *dbgen.Queries) error {
+func seedDemoHistory(db *sql.DB) error {
 	ctx := context.Background()
+	q := dbgen.New(db)
+	ledger := jobLedger{db: db}
 	history := []struct {
 		repo, profile, job, conclusion, backend string
 		minutesAgo                              int
@@ -280,17 +283,29 @@ func seedDemoHistory(q *dbgen.Queries) error {
 		if _, err := q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: name, ID: instanceID}); err != nil {
 			return err
 		}
-		if err := q.SetJobRoute(ctx, dbgen.SetJobRouteParams{BackendID: &bid, ID: jobID}); err != nil {
-			return err
-		}
-		if _, err := q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
-			InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID,
-			ProvisionedAt: &started, ID: jobID,
-		}); err != nil {
-			return err
-		}
-		if err := q.SetJobRunner(ctx, dbgen.SetJobRunnerParams{RunnerName: name, StartedAt: &started, ID: jobID}); err != nil {
-			return err
+		// The same lifecycle a real job walks, through the ledger.
+		for _, m := range []jobMove{
+			{From: "queued", To: "provisioning", Event: "routed to " + h.backend, Set: func(q *dbgen.Queries) error {
+				return q.SetJobRoute(ctx, dbgen.SetJobRouteParams{BackendID: &bid, ID: jobID})
+			}},
+			{From: "provisioning", To: "runner_online", Event: h.backend + " · " + name, Set: func(q *dbgen.Queries) error {
+				return q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
+					InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID, ProvisionedAt: &started, ID: jobID,
+				})
+			}},
+			{From: "runner_online", To: "running", Event: name, Set: func(q *dbgen.Queries) error {
+				return q.SetJobRunner(ctx, dbgen.SetJobRunnerParams{RunnerName: name, StartedAt: &started, ID: jobID})
+			}},
+			{From: "running", To: "completed", Event: h.conclusion, Set: func(q *dbgen.Queries) error {
+				return q.SetJobConclusion(ctx, dbgen.SetJobConclusionParams{Conclusion: h.conclusion, FinishedAt: &finished, ID: jobID})
+			}},
+			{From: "completed", To: "cleaned", Note: "job completed", Set: func(q *dbgen.Queries) error {
+				return q.SetJobCleaned(ctx, dbgen.SetJobCleanedParams{CleanedAt: &cleaned, ID: jobID})
+			}},
+		} {
+			if ok, err := ledger.move(ctx, jobID, m); !ok || err != nil {
+				return fmt.Errorf("demo history %s→%s: %v", m.From, m.To, err)
+			}
 		}
 		cacheMode := "read-write"
 		if h.repo == "ashiknesin/playground" {
@@ -300,12 +315,6 @@ func seedDemoHistory(q *dbgen.Queries) error {
 			return err
 		}
 		if err := q.SetJobCacheResult(ctx, dbgen.SetJobCacheResultParams{CacheHit: &hit, ID: jobID}); err != nil {
-			return err
-		}
-		if err := q.SetJobConclusion(ctx, dbgen.SetJobConclusionParams{Conclusion: h.conclusion, FinishedAt: &finished, ID: jobID}); err != nil {
-			return err
-		}
-		if err := q.SetJobCleaned(ctx, dbgen.SetJobCleanedParams{CleanedAt: &cleaned, Note: "job completed", ID: jobID}); err != nil {
 			return err
 		}
 		// The history is over: the VM is long gone.
