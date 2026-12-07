@@ -17,6 +17,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -38,6 +39,26 @@ const (
 	demoAdminPassword = "demo-password"
 )
 
+// demoDBKey marks a database the demo created (config table).
+const demoDBKey = "demo_database"
+
+// claimDemoDB refuses a database that holds real setup (an admin
+// password or a GitHub App) unless the demo created it, and marks a fresh
+// one as the demo's.
+func (s *Server) claimDemoDB() error {
+	ctx := context.Background()
+	q := dbgen.New(s.DB)
+	if v, err := q.GetConfig(ctx, demoDBKey); err == nil && v == "1" {
+		return nil
+	}
+	_, appErr := q.GetGithubApp(ctx)
+	if !s.setupNeeded() || appErr == nil {
+		return errors.New("refusing to run the demo on a database with real setup (admin password or GitHub App): " +
+			"the demo would replace its GitHub App credentials; point -db at a scratch file")
+	}
+	return s.setConfig(ctx, demoDBKey, "1")
+}
+
 // demoRepo is one repository the fake GitHub serves.
 type demoRepo struct {
 	ID            int64
@@ -55,6 +76,11 @@ var demoRepos = []demoRepo{
 // startDemo wires the fake GitHub, seeds the database, starts the
 // in-process agent and the job simulator.
 func (s *Server) startDemo() error {
+	// 0. The demo overwrites the GitHub App and seeds a well-known agent
+	// token: only ever on a database the demo itself created.
+	if err := s.claimDemoDB(); err != nil {
+		return err
+	}
 	// 1. Fake GitHub API (its key backs the sealed app credentials).
 	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
 	if err != nil {

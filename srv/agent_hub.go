@@ -74,7 +74,8 @@ type agentHub struct {
 	mu sync.Mutex
 	// conns by agent row id.
 	conns map[int64]*agentConn
-	// waiters for request/response frames by instance external id. Each
+	// waiters for request/response frames by (backend, instance external
+	// id): an agent can only ever answer for its own backend's VMs. Each
 	// waiter wants one frame type.
 	waiters map[string][]*hubWaiter
 	// mailbox holds frames that arrived before their waiter registered
@@ -118,8 +119,9 @@ func (h *agentHub) SendToBackend(ctx context.Context, backendID int64, f backend
 // Await waits for the next frame of typ with the instance's id. A frame
 // that arrived just before this call is replayed from the mailbox, so
 // send-then-await is safe.
-func (h *agentHub) Await(ctx context.Context, externalID, typ string, timeout time.Duration) (backend.Frame, error) {
-	key := externalID + ":" + typ
+func (h *agentHub) Await(ctx context.Context, backendID int64, externalID, typ string, timeout time.Duration) (backend.Frame, error) {
+	id := waiterKey(backendID, externalID)
+	key := id + ":" + typ
 	h.mu.Lock()
 	if f, ok := h.mailbox[key]; ok {
 		delete(h.mailbox, key)
@@ -127,12 +129,14 @@ func (h *agentHub) Await(ctx context.Context, externalID, typ string, timeout ti
 		return f, nil
 	}
 	w := &hubWaiter{typ: typ, ch: make(chan backend.Frame, 1)}
-	h.waiters[externalID] = append(h.waiters[externalID], w)
+	h.waiters[id] = append(h.waiters[id], w)
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		h.waiters[externalID] = removeWaiter(h.waiters[externalID], w)
+		if h.waiters[id] = removeWaiter(h.waiters[id], w); len(h.waiters[id]) == 0 {
+			delete(h.waiters, id)
+		}
 	}()
 
 	var timeoutCh <-chan time.Time
@@ -182,25 +186,30 @@ func removeWaiter(list []*hubWaiter, w *hubWaiter) []*hubWaiter {
 	return list
 }
 
-// notifyWaiters hands a frame to the first waiter registered for its id
-// that wants this frame type. With no matching waiter, the frame is kept
-// in the mailbox (single slot per id+type) for a waiter that registers a
-// moment later.
-func (h *agentHub) notifyWaiters(f backend.Frame) {
+func waiterKey(backendID int64, externalID string) string {
+	return fmt.Sprintf("%d/%s", backendID, externalID)
+}
+
+// notifyWaiters hands a frame from backendID's agent to the first waiter
+// registered for its id that wants this frame type, and reports whether
+// one took it. With no matching waiter, the frame is kept in the mailbox
+// (single slot per id+type) for a waiter that registers a moment later.
+func (h *agentHub) notifyWaiters(backendID int64, f backend.Frame) bool {
 	if f.ID == "" {
-		return
+		return false
 	}
+	id := waiterKey(backendID, f.ID)
 	h.mu.Lock()
-	list := h.waiters[f.ID]
+	list := h.waiters[id]
 	for i, w := range list {
 		if w.typ == f.Type {
-			h.waiters[f.ID] = append(list[:i], list[i+1:]...)
+			h.waiters[id] = append(list[:i], list[i+1:]...)
 			h.mu.Unlock()
 			select {
 			case w.ch <- f:
 			default:
 			}
-			return
+			return true
 		}
 	}
 	if len(h.mailbox) > 512 { // bound memory; unmatched frames are advisory
@@ -211,8 +220,9 @@ func (h *agentHub) notifyWaiters(f backend.Frame) {
 			}
 		}
 	}
-	h.mailbox[f.ID+":"+f.Type] = f
+	h.mailbox[id+":"+f.Type] = f
 	h.mu.Unlock()
+	return false
 }
 
 func (h *agentHub) pushEvent(ev hubEvent) {
@@ -307,10 +317,14 @@ func (h *agentHub) readLoop(c *agentConn) {
 				_ = q.TouchAgent(ctx, dbgen.TouchAgentParams{LastSeenAt: timePtr(time.Now()), ID: c.agentID})
 			}
 		case "created", "destroyed", "vms":
-			h.notifyWaiters(f)
+			h.notifyWaiters(c.backendID, f)
 		case "exited":
-			h.notifyWaiters(f)
-			h.pushEvent(hubEvent{Kind: "exited", BackendID: c.backendID, ExternalID: f.ID, ExitCode: f.Code})
+			// A watching awaitExit handles it; only an exit nobody is
+			// watching (e.g. after a restart) becomes a scheduler event,
+			// which then finds the frame in the mailbox.
+			if !h.notifyWaiters(c.backendID, f) {
+				h.pushEvent(hubEvent{Kind: "exited", BackendID: c.backendID, ExternalID: f.ID, ExitCode: f.Code})
+			}
 		default:
 			// Unknown frame types are ignored (protocol may grow).
 		}
@@ -334,11 +348,15 @@ func (h *agentHub) pingLoop(c *agentConn) {
 
 func (h *agentHub) dropConn(c *agentConn, why string) {
 	h.mu.Lock()
-	if h.conns[c.agentID] == c {
+	current := h.conns[c.agentID] == c
+	if current {
 		delete(h.conns, c.agentID)
 	}
 	h.mu.Unlock()
 	_ = c.conn.Close(websocket.StatusNormalClosure, why)
+	if !current {
+		return // replaced by a newer connection: the agent is still online
+	}
 	slog.Info("agent hub: agent disconnected", "agent", c.agentID, "backend", c.backendID, "why", why)
 	h.pushEvent(hubEvent{Kind: "gone", BackendID: c.backendID, AgentID: c.agentID})
 }

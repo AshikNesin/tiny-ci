@@ -15,7 +15,9 @@ import (
 // implemented by the hub, so backend/remote never imports srv (no cycle).
 type Hub interface {
 	SendToBackend(ctx context.Context, backendID int64, f backend.Frame) error
-	Await(ctx context.Context, externalID, typ string, timeout time.Duration) (backend.Frame, error)
+	// Await waits for a frame of typ about externalID from backendID's
+	// agent only.
+	Await(ctx context.Context, backendID int64, externalID, typ string, timeout time.Duration) (backend.Frame, error)
 	AgentSnapshot(backendID int64) (slots, vms int, vmTool string, online bool)
 }
 
@@ -50,7 +52,7 @@ func (r *Remote) Create(ctx context.Context, spec backend.Spec) (backend.Instanc
 	}); err != nil {
 		return backend.Instance{}, err
 	}
-	f, err := r.hub.Await(ctx, spec.Name, "created", createTimeout)
+	f, err := r.hub.Await(ctx, r.backendID, spec.Name, "created", createTimeout)
 	if err != nil {
 		return backend.Instance{}, err
 	}
@@ -63,7 +65,7 @@ func (r *Remote) Create(ctx context.Context, spec backend.Spec) (backend.Instanc
 func (r *Remote) Wait(ctx context.Context, externalID string) (backend.ExitStatus, error) {
 	// The scheduler's teardown is webhook-driven; Wait is the runner-exit
 	// signal for jobs GitHub never reports (crashed runners).
-	f, err := r.hub.Await(ctx, externalID, "exited", 0)
+	f, err := r.hub.Await(ctx, r.backendID, externalID, "exited", 0)
 	if err != nil {
 		return backend.ExitStatus{}, err
 	}
@@ -78,7 +80,7 @@ func (r *Remote) Destroy(ctx context.Context, externalID string) error {
 	}
 	// Best effort: a missing "destroyed" ack is not an error — the reaper
 	// and the orphan sweep will catch anything left behind.
-	_, _ = r.hub.Await(ctx, externalID, "destroyed", destroyTimeout)
+	_, _ = r.hub.Await(ctx, r.backendID, externalID, "destroyed", destroyTimeout)
 	return nil
 }
 
@@ -89,7 +91,7 @@ func (r *Remote) List(ctx context.Context) ([]backend.Instance, error) {
 	if err := r.hub.SendToBackend(ctx, r.backendID, backend.Frame{Type: "list", ID: listID}); err != nil {
 		return nil, err
 	}
-	f, err := r.hub.Await(ctx, listID, "vms", listTimeout)
+	f, err := r.hub.Await(ctx, r.backendID, listID, "vms", listTimeout)
 	if err != nil {
 		return nil, err
 	}

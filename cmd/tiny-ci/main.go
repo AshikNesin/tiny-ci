@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -100,6 +101,10 @@ func cmdServe(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *demo && !flagSet(fs, "db") {
+		// Never the production default: the demo seeds fake credentials.
+		*dbPath = filepath.Join(os.TempDir(), "tinyci-demo.sqlite3")
+	}
 	hostname, err := os.Hostname()
 	if err != nil {
 		hostname = "unknown"
@@ -179,4 +184,11 @@ func cmdJoin(args []string) error {
 		args = fs.Args()[1:]
 	}
 	return agent.Join(*server, code, *name, *configPath, *install)
+}
+
+// flagSet reports whether name was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }

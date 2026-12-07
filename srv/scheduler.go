@@ -105,6 +105,7 @@ func (sc *scheduler) loop() {
 			sc.place()
 		case <-slow.C:
 			sc.reap()
+			sc.hub.markStaleAgentsOffline(sc.ctx)
 		case <-sync.C:
 			sc.syncGithub()
 		}

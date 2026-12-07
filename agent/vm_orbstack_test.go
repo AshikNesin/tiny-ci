@@ -63,9 +63,9 @@ func TestOrbstackLive(t *testing.T) {
 	// The image stands in for the runner: it prints whether the JIT config
 	// arrived, then stays up until destroyed.
 	spec := backend.Spec{Name: job, CPU: 1, MemoryMB: 256, Image: "busybox", JITConfig: "jit-abc"}
-	args, env := tool.runArgs(spec)
+	args, env := tool.runArgs(spec, "")
 	args = append(args[:len(args)-len(runnerCommand)], "sh", "-c", `test "$`+jitEnvVar+`" = jit-abc && sleep 300`)
-	m.tool.runArgs = func(backend.Spec) ([]string, []string) { return args, env }
+	m.tool.runArgs = func(backend.Spec, string) ([]string, []string) { return args, env }
 	if err := m.Create(ctx, spec); err != nil {
 		t.Fatal(err)
 	}

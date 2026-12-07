@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -33,8 +34,13 @@ type cliTool struct {
 	name string // shown in logs: "container" | "orbstack"
 	bin  string // absolute path: launchd gives the agent a minimal PATH
 	// runArgs builds the `run` invocation and any extra environment for
-	// the CLI process itself.
-	runArgs func(spec backend.Spec) (args, env []string)
+	// the CLI process itself. envFile is set when the tool takes the job's
+	// secrets from a file (see envFile below).
+	runArgs func(spec backend.Spec, envFile string) (args, env []string)
+	// envFile: the tool reads the JIT config from a private file
+	// (--env-file) because it cannot inherit it from its own environment.
+	// The file lives in a 0700 directory and is removed when the VM ends.
+	envFile bool
 	// list returns the names of this tool's live job VMs.
 	list func(ctx context.Context) ([]string, error)
 	// rmArgs builds the invocation that force-removes one VM.
@@ -49,8 +55,9 @@ type cliTool struct {
 type cliManager struct {
 	tool cliTool
 
-	mu    sync.Mutex
-	procs map[string]*exec.Cmd
+	mu      sync.Mutex
+	procs   map[string]*exec.Cmd
+	secrets map[string]string // VM name → its env-file directory
 
 	healthMu sync.Mutex
 	healthAt time.Time
@@ -58,7 +65,7 @@ type cliManager struct {
 }
 
 func newCLIManager(tool cliTool) *cliManager {
-	return &cliManager{tool: tool, procs: map[string]*exec.Cmd{}}
+	return &cliManager{tool: tool, procs: map[string]*exec.Cmd{}, secrets: map[string]string{}}
 }
 
 // Tool is asked on every ping, so the answer is cached briefly.
@@ -78,7 +85,18 @@ func (m *cliManager) Create(ctx context.Context, spec backend.Spec) error {
 	if spec.Name == "" {
 		return fmt.Errorf("no VM name in spec")
 	}
-	args, env := m.tool.runArgs(spec)
+	var envFile string
+	if m.tool.envFile {
+		dir, err := writeSecretEnv(spec.JITConfig)
+		if err != nil {
+			return fmt.Errorf("%s: %w", m.tool.name, err)
+		}
+		envFile = filepath.Join(dir, "env")
+		m.mu.Lock()
+		m.secrets[spec.Name] = dir
+		m.mu.Unlock()
+	}
+	args, env := m.tool.runArgs(spec, envFile)
 	cmd := exec.Command(m.tool.bin, args...)
 	cmd.Env = append(os.Environ(), env...)
 	// The tool's own output goes to the agent log, line by line.
@@ -87,6 +105,7 @@ func (m *cliManager) Create(ctx context.Context, spec backend.Spec) error {
 	cmd.Stdout = out
 	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
+		m.removeSecrets(spec.Name)
 		return fmt.Errorf("%s start: %w", m.tool.name, err)
 	}
 	m.mu.Lock()
@@ -109,6 +128,7 @@ func (m *cliManager) Wait(ctx context.Context, externalID string) (backend.ExitS
 		m.mu.Lock()
 		delete(m.procs, externalID)
 		m.mu.Unlock()
+		m.removeSecrets(externalID)
 		st := backend.ExitStatus{}
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			st.Code = exitErr.ExitCode()
@@ -139,7 +159,32 @@ func (m *cliManager) Destroy(ctx context.Context, externalID string) error {
 		_ = cmd.Process.Kill()
 	}
 	_ = exec.CommandContext(dctx, m.tool.bin, m.tool.rmArgs(externalID)...).Run()
+	m.removeSecrets(externalID)
 	return nil
+}
+
+// writeSecretEnv writes the JIT config to <new 0700 dir>/env (0600) and
+// returns the directory.
+func writeSecretEnv(jit string) (string, error) {
+	dir, err := os.MkdirTemp("", "tinyci-job-")
+	if err != nil {
+		return "", fmt.Errorf("secret env dir: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "env"), []byte(jitEnvVar+"="+jit+"\n"), 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("secret env file: %w", err)
+	}
+	return dir, nil
+}
+
+func (m *cliManager) removeSecrets(name string) {
+	m.mu.Lock()
+	dir := m.secrets[name]
+	delete(m.secrets, name)
+	m.mu.Unlock()
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
 }
 
 func (m *cliManager) List() []string {

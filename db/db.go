@@ -95,7 +95,14 @@ func RunMigrations(db *sql.DB) error {
 		if executed[n] {
 			continue
 		}
-		if err := executeMigration(db, m); err != nil {
+		if probe := appliedUnrecorded[n]; probe != nil && probe(db) {
+			if err := recordMigration(db, n, m); err != nil {
+				return err
+			}
+			slog.Info("db: recorded migration applied earlier", "file", m, "number", n)
+			continue
+		}
+		if err := executeMigration(db, n, m); err != nil {
 			return fmt.Errorf("execute %s: %w", m, err)
 		}
 		slog.Info("db: applied migration", "file", m, "number", n)
@@ -103,13 +110,44 @@ func RunMigrations(db *sql.DB) error {
 	return nil
 }
 
-func executeMigration(db *sql.DB, filename string) error {
+// appliedUnrecorded detects migrations that ran on an existing database
+// without recording themselves (before the runner recorded every
+// migration): re-running them would fail.
+var appliedUnrecorded = map[int]func(*sql.DB) bool{
+	3: func(db *sql.DB) bool { return columnExists(db, "backends", "updated_at") },
+}
+
+func columnExists(db *sql.DB, table, column string) bool {
+	var n int
+	err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?", table, column).Scan(&n)
+	return err == nil && n > 0
+}
+
+// executeMigration runs one migration file and records it, atomically.
+func executeMigration(db *sql.DB, n int, filename string) error {
 	content, err := migrationFS.ReadFile("migrations/" + filename)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", filename, err)
 	}
-	if _, err := db.Exec(string(content)); err != nil {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	if _, err := tx.Exec(string(content)); err != nil {
 		return fmt.Errorf("exec %s: %w", filename, err)
+	}
+	if _, err := tx.Exec(recordSQL, n, filename); err != nil {
+		return fmt.Errorf("record %s: %w", filename, err)
+	}
+	return tx.Commit()
+}
+
+const recordSQL = "INSERT OR IGNORE INTO migrations (migration_number, migration_name) VALUES (?, ?)"
+
+func recordMigration(db *sql.DB, n int, filename string) error {
+	if _, err := db.Exec(recordSQL, n, filename); err != nil {
+		return fmt.Errorf("record %s: %w", filename, err)
 	}
 	return nil
 }
