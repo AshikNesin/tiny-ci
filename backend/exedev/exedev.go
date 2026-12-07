@@ -220,9 +220,42 @@ func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instan
 		// created despite a truncated/malformed response: manual reconciliation.
 		return backend.Instance{}, fmt.Errorf("exe.dev creation response did not confirm %s; reconcile before retry", spec.Name)
 	}
-	_, exit, startErr := b.exec(ctx, startRunnerCommand(spec.Name, spec.JITConfig))
-	if startErr == nil && exit != 0 {
-		startErr = fmt.Errorf("runner start exited %d", exit)
+	// 2. the runner, detached. A fresh VM may still be pulling its image or
+	// booting sshd when `new` returns, so retry the start until SSH answers
+	// (exe.dev docs: first boot can trail creation). Each retry first checks
+	// whether a previous attempt already started the runner.
+	started := false
+	var startErr error
+	deadline := time.Now().Add(2 * time.Minute)
+	for attempt := 0; !started && time.Now().Before(deadline); attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				startErr = ctx.Err()
+			case <-time.After(10 * time.Second):
+			}
+			if startErr != nil {
+				break
+			}
+			if _, aliveExit, aliveErr := b.exec(ctx, runnerAliveCommand(spec.Name)); aliveErr == nil && aliveExit == 0 {
+				started = true
+				break
+			}
+		}
+		_, exit, err := b.exec(ctx, startRunnerCommand(spec.Name, spec.JITConfig))
+		if err == nil && exit == 0 {
+			started = true
+			startErr = nil
+			break
+		}
+		if err != nil {
+			startErr = err
+		} else {
+			startErr = fmt.Errorf("runner start exited %d", exit)
+		}
+	}
+	if !started && startErr == nil {
+		startErr = errors.New("runner did not start within the wait window")
 	}
 	if startErr != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
