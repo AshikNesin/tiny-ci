@@ -390,29 +390,35 @@ func (s *Server) listInstallationRepos(ctx context.Context, installationID int64
 	if err != nil {
 		return nil, err
 	}
-	var out struct {
-		Repositories []struct {
-			ID            int64                  `json:"id"`
-			FullName      string                 `json:"full_name"`
-			Name          string                 `json:"name"`
-			Owner         struct{ Login string } `json:"owner"`
-			Visibility    string                 `json:"visibility"`
-			DefaultBranch string                 `json:"default_branch"`
-		} `json:"repositories"`
-	}
-	if err := s.githubJSON(ctx, http.MethodGet, "/installation/repositories?per_page=100", token, nil, &out); err != nil {
-		return nil, err
-	}
-	repos := make([]githubRepo, 0, len(out.Repositories))
-	for _, r := range out.Repositories {
-		owner := r.Owner.Login
-		if owner == "" && strings.Contains(r.FullName, "/") {
-			owner = strings.SplitN(r.FullName, "/", 2)[0]
+	repos := make([]githubRepo, 0, 100)
+	for page := 1; page <= 50; page++ {
+		var out struct {
+			TotalCount   int `json:"total_count"`
+			Repositories []struct {
+				ID            int64                  `json:"id"`
+				FullName      string                 `json:"full_name"`
+				Name          string                 `json:"name"`
+				Owner         struct{ Login string } `json:"owner"`
+				Visibility    string                 `json:"visibility"`
+				DefaultBranch string                 `json:"default_branch"`
+			} `json:"repositories"`
 		}
-		repos = append(repos, githubRepo{
-			ID: r.ID, FullName: r.FullName, Name: r.Name, Owner: owner,
-			Visibility: strings.ToLower(r.Visibility), DefaultBranch: r.DefaultBranch,
-		})
+		if err := s.githubJSON(ctx, http.MethodGet, fmt.Sprintf("/installation/repositories?per_page=100&page=%d", page), token, nil, &out); err != nil {
+			return nil, err
+		}
+		for _, r := range out.Repositories {
+			owner := r.Owner.Login
+			if owner == "" && strings.Contains(r.FullName, "/") {
+				owner = strings.SplitN(r.FullName, "/", 2)[0]
+			}
+			repos = append(repos, githubRepo{
+				ID: r.ID, FullName: r.FullName, Name: r.Name, Owner: owner,
+				Visibility: strings.ToLower(r.Visibility), DefaultBranch: r.DefaultBranch,
+			})
+		}
+		if page*100 >= out.TotalCount || len(out.Repositories) == 0 {
+			break
+		}
 	}
 	sort.Slice(repos, func(i, j int) bool { return repos[i].FullName < repos[j].FullName })
 	return repos, nil
