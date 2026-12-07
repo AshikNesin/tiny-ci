@@ -28,7 +28,7 @@ const FORK_POLICIES: Record<ForkPolicy, { label: string; short: string; desc: st
   sandbox: {
     label: "Sandbox",
     short: "exe.dev only, read-only cache",
-    desc: "Fork PRs run on exe.dev only, with a read-only cache and a strict time limit.",
+    desc: "Fork PRs run on exe.dev only, with a read-only cache and a strict 15-minute limit.",
   },
   refuse: {
     label: "Refuse",

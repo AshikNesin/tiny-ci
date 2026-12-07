@@ -3,6 +3,7 @@ package srv
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
 )
@@ -50,3 +51,33 @@ func TestCacheWriteBranches(t *testing.T) {
 }
 
 func join(xs []string) string { return strings.Join(xs, ",") }
+
+// A sandboxed fork PR never gets more than the strict ceiling; a profile
+// may still set a lower one.
+func TestJobCeiling(t *testing.T) {
+	cases := []struct {
+		profile   int64
+		sandboxed bool
+		want      time.Duration
+	}{
+		{0, false, defaultJobCeiling},
+		{120, false, 120 * time.Minute},
+		{0, true, sandboxJobCeiling},
+		{120, true, sandboxJobCeiling},
+		{5, true, 5 * time.Minute},
+	}
+	for _, c := range cases {
+		if got := jobCeiling(c.profile, c.sandboxed); got != c.want {
+			t.Errorf("jobCeiling(%d, %v) = %s, want %s", c.profile, c.sandboxed, got, c.want)
+		}
+	}
+	fork := dbgen.Job{ForkFullName: "someone/fork"}
+	for policy, want := range map[string]bool{"sandbox": true, "allow": false, "refuse": false} {
+		if got := sandboxedFork(fork, dbgen.Repo{ForkPolicy: policy}); got != want {
+			t.Errorf("sandboxedFork under %s = %v", policy, got)
+		}
+	}
+	if sandboxedFork(dbgen.Job{}, dbgen.Repo{ForkPolicy: "sandbox"}) {
+		t.Error("a same-repo job is not a fork")
+	}
+}

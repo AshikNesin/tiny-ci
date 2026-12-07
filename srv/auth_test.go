@@ -3,9 +3,11 @@ package srv
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -102,5 +104,39 @@ func TestSecurityHeaders(t *testing.T) {
 		if rec.Header().Get(h) == "" {
 			t.Errorf("missing %s", h)
 		}
+	}
+}
+
+// First-run setup is claimed once: of several racing requests exactly one
+// sets the password, and it is the one that was told it won.
+func TestSetupRaceHasOneWinner(t *testing.T) {
+	env := newTestEnv(t)
+	h := env.handler()
+	const n = 8
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := &authClient{t: t, h: h}
+			codes[i] = c.do("POST", "/api/v1/auth/setup", map[string]string{"password": fmt.Sprintf("password-%d", i)}, nil).Code
+		}()
+	}
+	wg.Wait()
+	winner := -1
+	for i, code := range codes {
+		if code == 200 {
+			if winner >= 0 {
+				t.Fatalf("two setups won: %d and %d (%v)", winner, i, codes)
+			}
+			winner = i
+		}
+	}
+	if winner < 0 {
+		t.Fatalf("no setup won: %v", codes)
+	}
+	if !env.validPassword(fmt.Sprintf("password-%d", winner)) {
+		t.Fatal("the stored password is not the winner's")
 	}
 }

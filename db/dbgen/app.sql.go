@@ -61,6 +61,29 @@ func (q *Queries) AgentHello(ctx context.Context, arg AgentHelloParams) error {
 	return err
 }
 
+const claimConfig = `-- name: ClaimConfig :execrows
+INSERT INTO config (key, value, updated_at) VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+WHERE config.value = ''
+`
+
+type ClaimConfigParams struct {
+	Key       string    `json:"key"`
+	Value     string    `json:"value"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Sets a config value only if it is unset or empty: first-run setup
+// claims the admin password atomically, so of two racing requests exactly
+// one wins (0 rows = someone else did).
+func (q *Queries) ClaimConfig(ctx context.Context, arg ClaimConfigParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimConfig, arg.Key, arg.Value, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const claimGithubFlow = `-- name: ClaimGithubFlow :execrows
 DELETE FROM github_flows WHERE state = ? AND binding = ? AND kind = ? AND expires_at > ?
 `
@@ -642,6 +665,38 @@ INSERT OR IGNORE INTO deliveries (id) VALUES (?)
 // webhook delivery dedupe
 func (q *Queries) InsertDelivery(ctx context.Context, id string) (int64, error) {
 	result, err := q.db.ExecContext(ctx, insertDelivery, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const insertGithubApp = `-- name: InsertGithubApp :execrows
+INSERT INTO github_app (id, app_id, slug, client_id, client_secret, private_key, webhook_secret)
+VALUES (1, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO NOTHING
+`
+
+type InsertGithubAppParams struct {
+	AppID         int64  `json:"app_id"`
+	Slug          string `json:"slug"`
+	ClientID      string `json:"client_id"`
+	ClientSecret  string `json:"client_secret"`
+	PrivateKey    string `json:"private_key"`
+	WebhookSecret string `json:"webhook_secret"`
+}
+
+// Insert-only: a connected app is replaced only by disconnecting first,
+// so two racing manifest callbacks cannot overwrite each other's key.
+func (q *Queries) InsertGithubApp(ctx context.Context, arg InsertGithubAppParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertGithubApp,
+		arg.AppID,
+		arg.Slug,
+		arg.ClientID,
+		arg.ClientSecret,
+		arg.PrivateKey,
+		arg.WebhookSecret,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -1248,35 +1303,6 @@ func (q *Queries) UpdateRoute(ctx context.Context, arg UpdateRouteParams) error 
 		arg.ID,
 	)
 	return err
-}
-
-const upsertGithubApp = `-- name: UpsertGithubApp :execresult
-INSERT INTO github_app (id, app_id, slug, client_id, client_secret, private_key, webhook_secret)
-VALUES (1, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET
-    app_id = excluded.app_id, slug = excluded.slug, client_id = excluded.client_id,
-    client_secret = excluded.client_secret, private_key = excluded.private_key,
-    webhook_secret = excluded.webhook_secret, updated_at = CURRENT_TIMESTAMP
-`
-
-type UpsertGithubAppParams struct {
-	AppID         int64  `json:"app_id"`
-	Slug          string `json:"slug"`
-	ClientID      string `json:"client_id"`
-	ClientSecret  string `json:"client_secret"`
-	PrivateKey    string `json:"private_key"`
-	WebhookSecret string `json:"webhook_secret"`
-}
-
-func (q *Queries) UpsertGithubApp(ctx context.Context, arg UpsertGithubAppParams) (sql.Result, error) {
-	return q.db.ExecContext(ctx, upsertGithubApp,
-		arg.AppID,
-		arg.Slug,
-		arg.ClientID,
-		arg.ClientSecret,
-		arg.PrivateKey,
-		arg.WebhookSecret,
-	)
 }
 
 const upsertInstallation = `-- name: UpsertInstallation :execresult

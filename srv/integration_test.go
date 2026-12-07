@@ -183,7 +183,7 @@ func seedTestApp(t *testing.T, s *Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dbgen.New(s.DB).UpsertGithubApp(context.Background(), dbgen.UpsertGithubAppParams{
+	if _, err := dbgen.New(s.DB).InsertGithubApp(context.Background(), dbgen.InsertGithubAppParams{
 		AppID: 42, Slug: "tiny-ci-test", PrivateKey: sealedKey, WebhookSecret: sealedWebhook,
 	}); err != nil {
 		t.Fatal(err)

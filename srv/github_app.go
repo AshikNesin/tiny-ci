@@ -235,11 +235,15 @@ func (s *Server) completeGithubManifest(r *http.Request) error {
 	if err != nil {
 		return fmt.Errorf("store the webhook secret: %w", err)
 	}
-	if _, err := q.UpsertGithubApp(ctx, dbgen.UpsertGithubAppParams{
+	n, err := q.InsertGithubApp(ctx, dbgen.InsertGithubAppParams{
 		AppID: conv.ID, Slug: conv.Slug, ClientID: conv.ClientID,
 		ClientSecret: "", PrivateKey: sealedKey, WebhookSecret: sealedWebhook,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
+	}
+	if n == 0 {
+		return errors.New("a GitHub App is already connected")
 	}
 	s.githubTokens.clear()
 	s.audit(ctx, "admin", "github.connect", fmt.Sprintf("app %s (%d)", conv.Slug, conv.ID))

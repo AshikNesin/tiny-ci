@@ -18,7 +18,7 @@ srv/               the control plane
   placement.go     one placement pass: occupancy snapshot + pure decide()
   backends.go      backend registry: rows → live Backend clients, rebuilt on change
   repos.go         repo normalisation + upsert (visibility, fork-policy defaults)
-  cache_trust.go   pure cache read/write decision (forks never write)
+  trust.go         pure trust rules: cache writes (forks never write), job ceilings
   scheduler.go     job state machine, reaper, reconcile, backend health
   agent_hub.go     WebSocket endpoint for Mac agents
   agent_join.go    POST /api/agent/join (one-time code → token)

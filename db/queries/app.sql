@@ -7,6 +7,14 @@ SELECT value FROM config WHERE key = ?;
 INSERT INTO config (key, value, updated_at) VALUES (?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
 
+-- Sets a config value only if it is unset or empty: first-run setup
+-- claims the admin password atomically, so of two racing requests exactly
+-- one wins (0 rows = someone else did).
+-- name: ClaimConfig :execrows
+INSERT INTO config (key, value, updated_at) VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+WHERE config.value = '';
+
 -- sessions
 
 -- name: CreateSession :exec
@@ -29,13 +37,12 @@ DELETE FROM sessions WHERE expires_at <= ?;
 -- name: GetGithubApp :one
 SELECT * FROM github_app WHERE id = 1;
 
--- name: UpsertGithubApp :execresult
+-- Insert-only: a connected app is replaced only by disconnecting first,
+-- so two racing manifest callbacks cannot overwrite each other's key.
+-- name: InsertGithubApp :execrows
 INSERT INTO github_app (id, app_id, slug, client_id, client_secret, private_key, webhook_secret)
 VALUES (1, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET
-    app_id = excluded.app_id, slug = excluded.slug, client_id = excluded.client_id,
-    client_secret = excluded.client_secret, private_key = excluded.private_key,
-    webhook_secret = excluded.webhook_secret, updated_at = CURRENT_TIMESTAMP;
+ON CONFLICT(id) DO NOTHING;
 
 -- name: DeleteGithubApp :exec
 DELETE FROM github_app;

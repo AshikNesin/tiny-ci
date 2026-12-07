@@ -46,8 +46,18 @@ func (s *Server) handleV1Setup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "hash password")
 		return
 	}
-	if err := s.setConfig(r.Context(), "admin_password_hash", string(hash)); err != nil {
+	// The check above is a fast path; the claim is the decision. Two
+	// racing first-run requests must not both "win" with the later one
+	// silently replacing the earlier password.
+	claimed, err := dbgen.New(s.DB).ClaimConfig(r.Context(), dbgen.ClaimConfigParams{
+		Key: "admin_password_hash", Value: string(hash), UpdatedAt: time.Now(),
+	})
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if claimed == 0 {
+		writeErr(w, http.StatusForbidden, "the admin password is already set")
 		return
 	}
 	s.audit(r.Context(), "admin", "setup", "admin password set")

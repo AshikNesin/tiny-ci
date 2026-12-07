@@ -112,7 +112,7 @@ func (s *Server) startDemo() error {
 	// 2. Seed: the app, installation, repos, profiles, backends, routes,
 	// an agent and an admin password.
 	q := dbgen.New(s.DB)
-	if _, err := q.UpsertGithubApp(context.Background(), dbgen.UpsertGithubAppParams{
+	if _, err := q.InsertGithubApp(context.Background(), dbgen.InsertGithubAppParams{
 		AppID: 99001, Slug: "tiny-ci-demo", PrivateKey: sealedKey, WebhookSecret: sealedWebhook,
 	}); err != nil {
 		return err

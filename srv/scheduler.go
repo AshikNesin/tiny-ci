@@ -660,7 +660,8 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 		InstanceID: instanceID, Name: name, Profile: profile.Name, Arch: profile.Arch,
 		CPU: int(profile.Cpu), MemoryMB: int(profile.MemoryMb), DiskGB: int(profile.DiskGb),
 		Image: profile.Image, JITConfig: jit, CacheMode: job.CacheMode,
-		RepoFullName: job.FullName, MaxMinutes: int(profile.MaxJobMinutes),
+		RepoFullName: job.FullName,
+		MaxMinutes:   int(jobCeiling(profile.MaxJobMinutes, sandboxedFork(job, repo)) / time.Minute),
 	}
 	inst, err := be.Create(ctx, spec)
 	if err != nil {
@@ -886,14 +887,22 @@ func (sc *scheduler) reap() {
 				},
 			})
 		default:
-			max := 60 * time.Minute
-			if hasJob {
-				if p, ok := profiles[job.Profile]; ok && p.MaxJobMinutes > 0 {
-					max = time.Duration(p.MaxJobMinutes) * time.Minute
-				}
+			if inst.State != "running" {
+				break
 			}
-			if inst.State == "running" && now.Sub(inst.CreatedAt) > max {
-				sc.reapInstance(inst, fmt.Sprintf("exceeded the profile's %s job ceiling", max))
+			max, sandboxed := defaultJobCeiling, false
+			if hasJob {
+				if repo, err := q.GetRepo(ctx, job.RepoID); err == nil {
+					sandboxed = sandboxedFork(job, repo)
+				}
+				max = jobCeiling(profiles[job.Profile].MaxJobMinutes, sandboxed)
+			}
+			if now.Sub(inst.CreatedAt) > max {
+				what := "the profile's"
+				if sandboxed {
+					what = "the fork sandbox's"
+				}
+				sc.reapInstance(inst, fmt.Sprintf("exceeded %s %s job ceiling", what, max))
 			}
 		}
 	}
