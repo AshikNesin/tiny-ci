@@ -1,13 +1,7 @@
 package exedev
 
-// Tests against a fake exe.dev HTTPS API: the exact command strings
-// tiny-ci sends (PRD §6), the ndjson response parsing, and the tolerant
-// `new`/`ls` reply handling pending the phase-0 spike.
-
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,288 +14,248 @@ import (
 	"github.com/ashiknesin/tiny-ci/backend"
 )
 
-// fakeExe is a stand-in exe.dev: bearer auth, one ndjson response per
-// command prefix.
 type fakeExe struct {
 	*httptest.Server
 	mu       sync.Mutex
 	commands []string
-	runnerUp map[string]bool // vm name → runner alive
-	t        *testing.T
+	handler  func(string, http.ResponseWriter, *http.Request)
 }
 
-func newFakeExe(t *testing.T) *fakeExe {
-	f := &fakeExe{runnerUp: map[string]bool{}, t: t}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/exec", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method", http.StatusMethodNotAllowed)
+func newFake(t *testing.T, handler func(string, http.ResponseWriter, *http.Request)) *fakeExe {
+	t.Helper()
+	f := &fakeExe{handler: handler}
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/exec" || r.Header.Get("Authorization") != "Bearer exe1.test" {
+			t.Error("wrong HTTP request")
+			http.Error(w, "bad request", 400)
 			return
 		}
-		if got := r.Header.Get("Authorization"); got != "Bearer exe1.test" {
-			http.Error(w, "auth", http.StatusUnauthorized)
-			return
-		}
-		if r.Header.Get("Accept") != "application/x-ndjson" {
-			http.Error(w, "accept", http.StatusBadRequest)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		cmd := string(body)
+		raw, _ := io.ReadAll(r.Body)
+		cmd := string(raw)
 		f.mu.Lock()
 		f.commands = append(f.commands, cmd)
 		f.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		enc := json.NewEncoder(w)
-		emit := func(v any) { _ = enc.Encode(v) }
-		b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
-
-		switch {
-		case strings.HasPrefix(cmd, "new "):
-			name := flagValue(cmd, "--name=")
-			f.mu.Lock()
-			f.runnerUp[name] = true
-			f.mu.Unlock()
-			emit(map[string]string{"stdout": b64(`{"name":"` + name + `","state":"running"}`)})
-			emit(map[string]any{"exit_code": 0})
-		case strings.HasPrefix(cmd, "ssh ") && strings.Contains(cmd, "pgrep"):
-			vm := strings.Fields(cmd)[1]
-			f.mu.Lock()
-			up := f.runnerUp[vm]
-			f.mu.Unlock()
-			if up {
-				emit(map[string]any{"exit_code": 0})
-			} else {
-				emit(map[string]any{"exit_code": 1})
+		if strings.HasPrefix(cmd, "ssh ") {
+			if r.Header.Get("Accept") != "application/x-ndjson" {
+				t.Errorf("SSH Accept = %q", r.Header.Get("Accept"))
 			}
-		case strings.HasPrefix(cmd, "ssh ") && strings.Contains(cmd, "run.sh"):
-			emit(map[string]string{"stdout": b64("started\n")})
-			emit(map[string]any{"exit_code": 0})
-		case strings.HasPrefix(cmd, "ls "):
-			emit(map[string]string{"stdout": b64(`[{"name":"tci-1","tags":["tiny-ci"]},{"name":"tci-2","tags":["tiny-ci"]},{"name":"someone-elses-vm","tags":[]}]`)})
-			emit(map[string]any{"exit_code": 0})
-		case strings.HasPrefix(cmd, "rm "):
-			vm := strings.Fields(cmd)[1]
-			f.mu.Lock()
-			delete(f.runnerUp, vm)
-			f.mu.Unlock()
-			emit(map[string]any{"exit_code": 0})
-		case cmd == "whoami":
-			emit(map[string]string{"stdout": b64("exedev\n")})
-			emit(map[string]any{"exit_code": 0})
-		default:
-			emit(map[string]any{"exit_code": 1})
+		} else if r.Header.Get("Accept") == "application/x-ndjson" {
+			t.Errorf("non-SSH negotiated NDJSON: %s", cmd)
 		}
-	})
-	f.Server = httptest.NewServer(mux)
+		f.handler(cmd, w, r)
+	}))
 	t.Cleanup(f.Close)
 	return f
 }
-
-func flagValue(cmd, flag string) string {
-	for _, field := range strings.Fields(cmd) {
-		if strings.HasPrefix(field, flag) {
-			return strings.TrimPrefix(field, flag)
-		}
-	}
-	return ""
-}
-
 func (f *fakeExe) received() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.commands...)
 }
-
-func newTestBackend(t *testing.T, f *fakeExe) *Backend {
+func testBackend(f *fakeExe) *Backend {
 	b := New(Options{Token: "exe1.test", BaseURL: f.URL})
-	b.pollEvery = 20 * time.Millisecond
+	b.pollEvery = 5 * time.Millisecond
 	return b
 }
+func send(w http.ResponseWriter, s string) { _, _ = fmt.Fprint(w, s) }
 
-// The `new` command for one job VM: standalone sandbox, tci- name, the
-// tiny-ci tag, profile shape, warm image (PRD §6).
-func TestNewVMCommand(t *testing.T) {
-	got := newVMCommand("tci-7", 4, 8192, 20, "ghcr.io/x/runner:1")
+func TestCommands(t *testing.T) {
 	want := "new --standalone --name=tci-7 --tag=tiny-ci --cpu=4 --memory=8192MB --disk=20GB --image=ghcr.io/x/runner:1"
-	if got != want {
-		t.Fatalf("got  %s\nwant %s", got, want)
+	if got := newVMCommand("tci-7", 4, 8192, 20, "ghcr.io/x/runner:1"); got != want {
+		t.Fatalf("got %s", got)
 	}
-	if got := newVMCommand("tci-1", 0, 0, 0, ""); got != "new --standalone --name=tci-1 --tag=tiny-ci" {
-		t.Fatalf("minimal shape: %s", got)
-	}
-}
-
-// The runner start command: detached (exe.dev stops commands when the
-// request ends), inside the warm image's runner directory, JIT config as
-// one unquoted token (PRD §6).
-func TestStartRunnerCommand(t *testing.T) {
-	got := startRunnerCommand("tci-7", "QUJD")
-	want := `ssh tci-7 "cd /home/exedev/actions-runner && setsid nohup ./run.sh --jitconfig QUJD >/runner.log 2>&1 & echo started"`
-	if got != want {
-		t.Fatalf("got  %s\nwant %s", got, want)
+	if got := startRunnerCommand("tci-7", "QUJD"); !strings.Contains(got, "setsid nohup") || !strings.Contains(got, ">/tmp/tiny-ci-runner.log") {
+		t.Fatal(got)
 	}
 }
-
-func TestRunnerAliveAndRmCommands(t *testing.T) {
-	if got := runnerAliveCommand("tci-9"); got != "ssh tci-9 pgrep -f run.sh" {
-		t.Fatalf("alive: %s", got)
-	}
-	if got := rmCommand("tci-9"); got != "rm tci-9" {
-		t.Fatalf("rm: %s", got)
-	}
-}
-
-// Create: VM then runner; on a runner-start failure the VM is cleaned up.
-func TestCreate(t *testing.T) {
-	f := newFakeExe(t)
-	b := newTestBackend(t, f)
-
-	inst, err := b.Create(context.Background(), backend.Spec{
-		Name: "tci-1", CPU: 4, MemoryMB: 8192, DiskGB: 20,
-		Image: "ghcr.io/x/runner:1", JITConfig: "QUJD",
+func TestOrdinaryJSONAndLifecycle(t *testing.T) {
+	f := newFake(t, func(cmd string, w http.ResponseWriter, r *http.Request) {
+		switch {
+		case cmd == "whoami":
+			send(w, `{"email":"test@example.com"}`)
+		case strings.HasPrefix(cmd, "new "):
+			send(w, `{"vm_name":"tci-1","ssh_dest":"tci-1.exe.xyz"}`)
+		case strings.HasPrefix(cmd, "ssh "):
+			send(w, "{\"stdout\":\"c3RhcnRlZAo=\"}\n{\"exit_code\":0}\n")
+		case cmd == "ls --json":
+			send(w, `{"vms":[{"vm_name":"tci-1","status":"running","tags":["tiny-ci"]},{"vm_name":"other"}]}`)
+		case cmd == "rm tci-1":
+			send(w, `{"vm_name":"tci-1"}`)
+		default:
+			http.Error(w, "unknown", 422)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
+	b := testBackend(f)
+	if free, total, err := b.Capacity(context.Background()); err != nil || free != 1 || total != 1 {
+		t.Fatalf("capacity %d %d %v", free, total, err)
 	}
-	if inst.ExternalID != "tci-1" || inst.State != "running" {
-		t.Fatalf("instance: %+v", inst)
+	inst, err := b.Create(context.Background(), backend.Spec{Name: "tci-1", JITConfig: "QUJD", Image: "ubuntu:22.04"})
+	if err != nil || inst.ExternalID != "tci-1" {
+		t.Fatalf("create %+v %v", inst, err)
 	}
-	cmds := f.received()
-	if len(cmds) != 2 {
-		t.Fatalf("commands: %v", cmds)
-	}
-	if !strings.HasPrefix(cmds[0], "new --standalone --name=tci-1") || !strings.Contains(cmds[0], "--tag=tiny-ci") {
-		t.Fatalf("new command: %s", cmds[0])
-	}
-	if !strings.Contains(cmds[1], "run.sh --jitconfig QUJD") || !strings.Contains(cmds[1], "setsid nohup") {
-		t.Fatalf("start command: %s", cmds[1])
-	}
-}
-
-// Wait: exit 0 while the runner lives, exit 1 once it is gone.
-func TestWait(t *testing.T) {
-	f := newFakeExe(t)
-	b := newTestBackend(t, f)
-	if _, err := b.Create(context.Background(), backend.Spec{Name: "tci-1", JITConfig: "X"}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Runner "finishes" after 100ms.
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		f.mu.Lock()
-		f.runnerUp["tci-1"] = false
-		f.mu.Unlock()
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	st, err := b.Wait(ctx, "tci-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Code != 0 {
-		t.Fatalf("exit status: %+v", st)
-	}
-}
-
-// Destroy is idempotent: rm on a missing VM is success.
-func TestDestroyIdempotent(t *testing.T) {
-	f := newFakeExe(t)
-	b := newTestBackend(t, f)
-	if err := b.Destroy(context.Background(), "never-existed"); err != nil {
-		t.Fatalf("destroying a missing VM must not error: %v", err)
+	list, err := b.List(context.Background())
+	if err != nil || len(list) != 1 || list[0].ExternalID != "tci-1" {
+		t.Fatalf("list %+v %v", list, err)
 	}
 	if err := b.Destroy(context.Background(), "tci-1"); err != nil {
 		t.Fatal(err)
 	}
 }
-
-// List: only tiny-ci-tagged VMs (orphan sweep, PRD §6).
-func TestListFiltersByTag(t *testing.T) {
-	f := newFakeExe(t)
-	b := newTestBackend(t, f)
-	vms, err := b.List(context.Background())
-	if err != nil {
-		t.Fatal(err)
+func TestSSHStream(t *testing.T) {
+	tests := []struct {
+		name, body string
+		exit       int
+		out        string
+		bad        bool
+	}{
+		{"success", "{\"stdout\":\"aGVsbG8g\"}\n\n{\"stderr\":\"b29wcw==\"}\n{\"stdout\":\"d29ybGQK\"}\n{\"exit_code\":3}\n", 3, "hello world\n", false},
+		{"missing terminal", "{\"stdout\":\"eA==\"}\n", 0, "", true},
+		{"error", "{\"error\":\"connection lost\"}\n", 0, "", true},
+		{"bad stdout", "{\"stdout\":\"!\"}\n{\"exit_code\":0}\n", 0, "", true},
+		{"bad stderr", "{\"stderr\":\"!\"}\n{\"exit_code\":0}\n", 0, "", true},
+		{"malformed", "{\"stdout\":\"eA==\"\n", 0, "", true},
+		{"unknown", "{\"other\":1}\n{\"exit_code\":0}\n", 0, "", true},
+		{"after exit", "{\"exit_code\":0}\n{\"stdout\":\"eA==\"}\n", 0, "", true},
+		{"ambiguous record", "{\"stdout\":\"eA==\",\"exit_code\":0}\n", 0, "", true},
 	}
-	if len(vms) != 2 || vms[0].ExternalID != "tci-1" || vms[1].ExternalID != "tci-2" {
-		t.Fatalf("vms: %+v", vms)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFake(t, func(_ string, w http.ResponseWriter, _ *http.Request) { send(w, tt.body) })
+			out, exit, err := testBackend(f).exec(context.Background(), "ssh tci-1 echo hi")
+			if tt.bad {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				return
+			}
+			if err != nil || string(out) != tt.out || exit != tt.exit {
+				t.Fatalf("out %q exit %d err %v", out, exit, err)
+			}
+		})
 	}
 }
-
-// Capacity is the liveness probe (whoami).
-func TestCapacity(t *testing.T) {
-	f := newFakeExe(t)
-	b := newTestBackend(t, f)
-	free, total, err := b.Capacity(context.Background())
-	if err != nil || free != 1 || total != 1 {
-		t.Fatalf("capacity: %d/%d %v", free, total, err)
+func TestInvalidOrdinaryJSONAndList(t *testing.T) {
+	for _, body := range []string{"not JSON", `{}`, `{"vms":null}`, `{"vms":[{"name":"tci-1"}]}`, `{"vms":"oops"}`} {
+		t.Run(body, func(t *testing.T) {
+			f := newFake(t, func(_ string, w http.ResponseWriter, _ *http.Request) { send(w, body) })
+			if _, err := testBackend(f).List(context.Background()); err == nil {
+				t.Fatal("expected invalid list error")
+			}
+		})
+	}
+	f := newFake(t, func(_ string, w http.ResponseWriter, _ *http.Request) { send(w, `{"vms":[]}`) })
+	if list, err := testBackend(f).List(context.Background()); err != nil || len(list) != 0 {
+		t.Fatalf("list %v %v", list, err)
 	}
 }
-
-// Tolerant parsing of `new`/`ls` replies (exact shapes pending the
-// spike): bare object, array, NDJSON stream.
-func TestParseVMName(t *testing.T) {
-	cases := map[string]string{
-		`{"name":"tci-5"}`:         "tci-5",
-		`[{"name":"tci-5"}]`:       "tci-5",
-		"{\"name\":\"tci-5\"}\n":   "tci-5",
-		`{"name":"a"}{"name":"b"}`: "a", // ndjson stream
-		`{"id":9}`:                 "",
+func TestCreateNeverCleansUnconfirmedName(t *testing.T) {
+	for _, body := range []string{`{"vm_name":"other"}`, `{"name":"tci-1"}`, `{}`, "bad"} {
+		t.Run(body, func(t *testing.T) {
+			f := newFake(t, func(_ string, w http.ResponseWriter, _ *http.Request) { send(w, body) })
+			_, err := testBackend(f).Create(context.Background(), backend.Spec{Name: "tci-1", JITConfig: "QUJD"})
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if cmds := f.received(); len(cmds) != 1 || !strings.HasPrefix(cmds[0], "new ") {
+				t.Fatalf("commands %v", cmds)
+			}
+		})
 	}
-	for in, want := range cases {
-		if got := parseVMName([]byte(in)); got != want {
-			t.Errorf("parseVMName(%q) = %q, want %q", in, got, want)
+	f := newFake(t, func(_ string, w http.ResponseWriter, _ *http.Request) { http.Error(w, "already exists", 422) })
+	if _, err := testBackend(f).Create(context.Background(), backend.Spec{Name: "tci-1", JITConfig: "QUJD"}); err == nil || len(f.received()) != 1 {
+		t.Fatalf("err=%v cmds=%v", err, f.received())
+	}
+}
+func TestCreateCleanupUsesFreshContextAndSurfacesFailure(t *testing.T) {
+	for _, cleanupFails := range []bool{false, true} {
+		t.Run(fmt.Sprint(cleanupFails), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := newFake(t, func(cmd string, w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasPrefix(cmd, "new "):
+					send(w, `{"vm_name":"tci-1"}`)
+				case strings.HasPrefix(cmd, "ssh "):
+					cancel()
+					send(w, "{\"exit_code\":1}\n")
+				case cmd == "rm tci-1":
+					if cleanupFails {
+						http.Error(w, "denied", 403)
+					} else {
+						send(w, `{}`)
+					}
+				case cmd == "ls --json":
+					send(w, `{"vms":[{"vm_name":"tci-1","tags":["tiny-ci"]}]}`)
+				}
+			})
+			_, err := testBackend(f).Create(ctx, backend.Spec{Name: "tci-1", JITConfig: "QUJD"})
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if cleanupFails && !strings.Contains(err.Error(), "cleanup of tci-1 failed") {
+				t.Fatal(err)
+			}
+			cmds := strings.Join(f.received(), "|")
+			if !strings.Contains(cmds, "rm tci-1") {
+				t.Fatal(cmds)
+			}
+		})
+	}
+}
+func TestDestroyRequiresConfirmedAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		list    string
+		wantErr bool
+	}{{`{"vms":[]}`, false}, {`{"vms":[{"vm_name":"tci-1"}]}`, true}, {`{}`, true}} {
+		t.Run(tc.list, func(t *testing.T) {
+			f := newFake(t, func(cmd string, w http.ResponseWriter, _ *http.Request) {
+				if strings.HasPrefix(cmd, "rm ") {
+					http.Error(w, "error", 422)
+				} else {
+					send(w, tc.list)
+				}
+			})
+			err := testBackend(f).Destroy(context.Background(), "tci-1")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error %v", err)
+			}
+		})
+	}
+}
+func TestWaitDoesNotConflateListSuccessWithAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		list    string
+		wantErr bool
+	}{{`{"vms":[]}`, false}, {`{"vms":[{"vm_name":"tci-1"}]}`, true}, {`{}`, true}} {
+		t.Run(tc.list, func(t *testing.T) {
+			f := newFake(t, func(cmd string, w http.ResponseWriter, _ *http.Request) {
+				if strings.HasPrefix(cmd, "ssh ") {
+					http.Error(w, "temporary", 500)
+				} else {
+					send(w, tc.list)
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			_, err := testBackend(f).Wait(ctx, "tci-1")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error %v", err)
+			}
+		})
+	}
+}
+func TestInputValidationPreventsCommandInjection(t *testing.T) {
+	f := newFake(t, func(_ string, w http.ResponseWriter, _ *http.Request) { send(w, `{}`) })
+	b := testBackend(f)
+	for _, spec := range []backend.Spec{{Name: "x;rm y", JITConfig: "QUJD"}, {Name: "tci-1", JITConfig: "$(oops)"}, {Name: "tci-1", Image: "image --flag", JITConfig: "QUJD"}} {
+		if _, err := b.Create(context.Background(), spec); err == nil {
+			t.Fatalf("accepted %+v", spec)
 		}
 	}
-}
-
-func TestParseVMList(t *testing.T) {
-	in := []byte(`[{"name":"a","tags":["tiny-ci"]},{"name":"b","tags":[]}]`)
-	vms := parseVMList(in)
-	if len(vms) != 2 || vms[0].Name != "a" || !vms[0].hasTag("tiny-ci") || vms[1].hasTag("tiny-ci") {
-		t.Fatalf("vms: %+v", vms)
+	if err := b.Destroy(context.Background(), "x;rm y"); err == nil {
+		t.Fatal("accepted unsafe name")
 	}
-	if got := parseVMList(nil); got != nil {
-		t.Fatalf("empty: %+v", got)
-	}
-	if got := parseVMList([]byte(`{"vms":[{"name":"x"}]}`)); len(got) != 1 || got[0].Name != "x" {
-		t.Fatalf("wrapped: %+v", got)
-	}
-}
-
-// The ndjson reader: base64 stdout parts, blank keepalive lines, an
-// error line, and a missing exit code.
-func TestExecNJSON(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "ignored")
-		w.(http.Flusher).Flush()
-	}))
-	defer srv.Close()
-	b := New(Options{BaseURL: srv.URL, Token: "x"})
-	// The fake above writes plain text, not ndjson: exec must complain.
-	if _, _, err := b.exec(context.Background(), "whoami"); err == nil {
-		t.Fatal("expected a parse error for non-JSON output")
-	}
-
-	// A proper ndjson stream with keepalives.
-	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		enc := json.NewEncoder(w)
-		_ = enc.Encode(map[string]string{"stdout": base64.StdEncoding.EncodeToString([]byte("hello "))})
-		_, _ = w.Write([]byte("\n\n")) // keepalive blanks
-		_ = enc.Encode(map[string]string{"stdout": base64.StdEncoding.EncodeToString([]byte("world\n"))})
-		_ = enc.Encode(map[string]any{"exit_code": 3})
-	}))
-	defer srv2.Close()
-	b2 := New(Options{BaseURL: srv2.URL, Token: "x"})
-	out, exit, err := b2.exec(context.Background(), "ssh x echo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(out) != "hello world\n" || exit != 3 {
-		t.Fatalf("out=%q exit=%d", out, exit)
+	if len(f.received()) != 0 {
+		t.Fatal(f.received())
 	}
 }
