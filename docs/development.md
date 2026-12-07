@@ -7,13 +7,18 @@ cmd/tiny-ci/       one binary: serve | agent | join | version
 srv/               the control plane
   server.go        Server, Options, New(), Serve()
   routes.go        THE route table (used by Serve and tests; no drift)
-  auth.go          sessions, admin password, audit
+  auth.go          sessions, admin password (throttled), audit
+  ratelimit.go     per-client token bucket for password guesses
   api_v1.go        UI API: envelope, session guard, route registration
   api_v1_handlers.go UI API handlers (wire types: web/src/lib/types.ts)
   github_app.go    manifest flow, install flow, disconnect
   github_client.go app JWTs, installation tokens, JIT runners, run details
   github_webhook.go verify, dedupe, dispatch (workflow_job et al.)
   router.go        rules → placement, pure and table-tested
+  placement.go     one placement pass: occupancy snapshot + pure decide()
+  backends.go      backend registry: rows → live Backend clients, rebuilt on change
+  repos.go         repo normalisation + upsert (visibility, fork-policy defaults)
+  cache_trust.go   pure cache read/write decision (forks never write)
   scheduler.go     job state machine, reaper, reconcile, backend health
   agent_hub.go     WebSocket endpoint for Mac agents
   agent_join.go    POST /api/agent/join (one-time code → token)
@@ -37,7 +42,10 @@ inserts the job; the run's event/branch/fork is fetched from GitHub (the
 trust decisions never read anything a job reports). The scheduler's
 `place()` pass routes queued/waiting jobs through the pure `route()`
 function: first matching rule, ordered backends, overflow waits, per-rule
-slot limits, architecture and public-repo placement (SEC-1). Provisioning
+slot limits, architecture, public-repo placement (SEC-1) and the fork
+sandbox (a sandboxed fork PR only ever lands on exe.dev). Each pass loads
+one occupancy snapshot (`placement.go`); the decision per job is pure and
+the pass reserves slots as it places, so one tick never oversubscribes. Provisioning
 mints a repo-scoped JIT runner (one job, one repository), creates a VM
 through the backend's interface, and records `runner_online`.
 `in_progress` names the runner that took the job and decides the cache
@@ -71,6 +79,25 @@ in-process agent with fake VMs connected through the real hub, and a
 simulator that sends signed webhooks through the real intake. It exists so
 the dashboard can be developed and demoed without credentials; nothing in
 srv/dev.go runs in production mode.
+
+Without `-db`, `-demo` uses a scratch database in the OS temp dir. The demo
+marks the database it creates and refuses to seed one that already has an
+admin password or GitHub App it did not make, so pointing `-demo` at a real
+database cannot overwrite it.
+
+## Security notes
+
+- Password sign-in and password change are throttled per client (5
+  attempts, then one every 12 s; 429 with Retry-After).
+- `/api/v1` refuses cross-site requests (Origin/Sec-Fetch-Site), and every
+  response carries nosniff, frame-deny, a restrictive CSP and, behind
+  https, HSTS.
+- Changing the password keeps the current browser signed in and revokes
+  every other session.
+- The JIT runner config reaches a Mac VM through a 0600 env file, never a
+  process argument; the file is removed when the VM stops.
+- Agent frames are scoped to the backend whose token sent them, so one Mac
+  cannot answer for another's VMs.
 
 ## Tests
 

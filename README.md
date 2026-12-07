@@ -48,7 +48,8 @@ Opens a dashboard at <http://localhost:9700> animated by the **real**
 pipeline — signed webhooks, routing, JIT minting against a fake GitHub,
 provisioning through a real in-process agent with fake VMs, teardown —
 just without GitHub, a Mac or exe.dev behind it. Sign in with
-`demo-password`.
+`demo-password`. The demo keeps its data in a scratch database in the OS
+temp dir unless you pass `-db`.
 
 ## For real
 
