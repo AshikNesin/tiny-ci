@@ -131,12 +131,15 @@ func (sc *scheduler) reloadBackends() error {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	for _, row := range rows {
-		if _, ok := sc.backends[row.ID]; ok {
-			continue // keep live state (fake VMs, remote waiters)
-		}
 		switch row.Kind {
 		case "exedev":
+			// Always rebuild: the client carries the sealed token, so a rotated
+			// token must take effect without a restart. The client is stateless
+			// (VM state lives in exe.dev and the instances table).
 			if sc.s.demo {
+				if _, ok := sc.backends[row.ID]; ok {
+					continue // keep live state (demo per-job timers)
+				}
 				// Demo mode: a per-job timer stands in for the real VMs.
 				sc.backends[row.ID] = fake.New(fake.Options{RunSeconds: 9, Slots: int(row.Slots)})
 				continue
@@ -154,6 +157,9 @@ func (sc *scheduler) reloadBackends() error {
 				Token: token, BaseURL: sc.s.exedevBase, HTTP: sc.s.exedevHTTP,
 			})
 		case "agent":
+			if _, ok := sc.backends[row.ID]; ok {
+				continue // keep live state (remote waiters)
+			}
 			sc.backends[row.ID] = remote.New(sc.hub, row.ID)
 		}
 	}
