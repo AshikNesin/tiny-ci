@@ -15,31 +15,16 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
-
-	"github.com/ashiknesin/tiny-ci/backend"
 )
 
 const containerBin = "/usr/local/bin/container"
-
-// containerRunArgs builds the `container run` invocation for one job VM.
-func containerRunArgs(spec backend.Spec) (args, env []string) {
-	args = []string{"run", "--rm", "--name", spec.Name}
-	if spec.CPU > 0 {
-		args = append(args, "--cpus", fmt.Sprint(spec.CPU))
-	}
-	if spec.MemoryMB > 0 {
-		args = append(args, "--memory", fmt.Sprintf("%dMiB", spec.MemoryMB))
-	}
-	args = append(args, "--env", jitEnvVar+"="+spec.JITConfig, imageOrDefault(spec.Image))
-	args = append(args, runnerCommand...)
-	return args, nil
-}
 
 func newContainerTool() cliTool {
 	return cliTool{
 		name:    "container",
 		bin:     containerBin,
 		runArgs: containerRunArgs,
+		envFile: true,
 		list: func(ctx context.Context) ([]string, error) {
 			out, err := exec.CommandContext(ctx, containerBin, "ls", "--json").Output()
 			if err != nil {

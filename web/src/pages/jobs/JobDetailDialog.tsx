@@ -213,15 +213,10 @@ function JobDetailBody({ detail }: { detail: JobDetail }) {
   );
 }
 
-/**
- * The cache outcome, in one place. The contract types `cacheHit` as
- * `boolean | null`, but the wire sends 1/0 when the job mounted a cache (and
- * null when it never did) — read both so a hit never renders as a dash.
- */
+/** The cache outcome: null until the job mounted a cache. */
 function cacheOutcome(hit: Job["cacheHit"]): "hit" | "miss" | "unknown" {
-  const value = hit as boolean | number | null | undefined;
-  if (value === true || value === 1) return "hit";
-  if (value === false || value === 0) return "miss";
+  if (hit === true) return "hit";
+  if (hit === false) return "miss";
   return "unknown";
 }
 

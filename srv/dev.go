@@ -15,8 +15,10 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -29,6 +31,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/ashiknesin/tiny-ci/agent"
+	"github.com/ashiknesin/tiny-ci/backend"
+	"github.com/ashiknesin/tiny-ci/backend/fake"
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
 )
 
@@ -37,6 +41,26 @@ const (
 	demoAgentToken    = "tci_agent_demo0000000000000000000000000000"
 	demoAdminPassword = "demo-password"
 )
+
+// demoDBKey marks a database the demo created (config table).
+const demoDBKey = "demo_database"
+
+// claimDemoDB refuses a database that holds real setup (an admin
+// password or a GitHub App) unless the demo created it, and marks a fresh
+// one as the demo's.
+func (s *Server) claimDemoDB() error {
+	ctx := context.Background()
+	q := dbgen.New(s.DB)
+	if v, err := q.GetConfig(ctx, demoDBKey); err == nil && v == "1" {
+		return nil
+	}
+	_, appErr := q.GetGithubApp(ctx)
+	if !s.setupNeeded() || appErr == nil {
+		return errors.New("refusing to run the demo on a database with real setup (admin password or GitHub App): " +
+			"the demo would replace its GitHub App credentials; point -db at a scratch file")
+	}
+	return s.setConfig(ctx, demoDBKey, "1")
+}
 
 // demoRepo is one repository the fake GitHub serves.
 type demoRepo struct {
@@ -55,6 +79,18 @@ var demoRepos = []demoRepo{
 // startDemo wires the fake GitHub, seeds the database, starts the
 // in-process agent and the job simulator.
 func (s *Server) startDemo() error {
+	// 0. The demo overwrites the GitHub App and seeds a well-known agent
+	// token: only ever on a database the demo itself created.
+	if err := s.claimDemoDB(); err != nil {
+		return err
+	}
+	// Fake VMs stand in for exe.dev; the Mac is a real in-process agent.
+	s.scheduler.backends.factory = func(row dbgen.Backend) (backend.Backend, error) {
+		if row.Kind == "exedev" {
+			return fake.New(fake.Options{RunSeconds: 9, Slots: int(row.Slots)}), nil
+		}
+		return s.productionBackends(row)
+	}
 	// 1. Fake GitHub API (its key backs the sealed app credentials).
 	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
 	if err != nil {
@@ -76,7 +112,7 @@ func (s *Server) startDemo() error {
 	// 2. Seed: the app, installation, repos, profiles, backends, routes,
 	// an agent and an admin password.
 	q := dbgen.New(s.DB)
-	if _, err := q.UpsertGithubApp(context.Background(), dbgen.UpsertGithubAppParams{
+	if _, err := q.InsertGithubApp(context.Background(), dbgen.InsertGithubAppParams{
 		AppID: 99001, Slug: "tiny-ci-demo", PrivateKey: sealedKey, WebhookSecret: sealedWebhook,
 	}); err != nil {
 		return err
@@ -87,8 +123,8 @@ func (s *Server) startDemo() error {
 		return err
 	}
 	for _, r := range demoRepos {
-		if _, err := q.UpsertRepo(context.Background(), dbgen.UpsertRepoParams{
-			ID: r.ID, InstallationID: 900001, FullName: r.Owner + "/" + r.Name,
+		if err := upsertRepo(context.Background(), q, 900001, githubRepo{
+			ID: r.ID, FullName: r.Owner + "/" + r.Name,
 			Owner: r.Owner, Name: r.Name, Visibility: r.Visibility, DefaultBranch: r.DefaultBranch,
 		}); err != nil {
 			return err
@@ -113,7 +149,7 @@ func (s *Server) startDemo() error {
 	}()
 
 	// 5. History + the simulator.
-	if err := seedDemoHistory(q); err != nil {
+	if err := seedDemoHistory(s.DB); err != nil {
 		return err
 	}
 	go runDemoSimulator(s, mux, fakeGH)
@@ -191,8 +227,10 @@ func seedDemoConfig(q *dbgen.Queries) error {
 
 // seedDemoHistory: a handful of finished jobs so the Jobs page is alive
 // immediately.
-func seedDemoHistory(q *dbgen.Queries) error {
+func seedDemoHistory(db *sql.DB) error {
 	ctx := context.Background()
+	q := dbgen.New(db)
+	ledger := jobLedger{db: db}
 	history := []struct {
 		repo, profile, job, conclusion, backend string
 		minutesAgo                              int
@@ -242,17 +280,32 @@ func seedDemoHistory(q *dbgen.Queries) error {
 			return instErr
 		}
 		instanceID, _ := instRes.LastInsertId()
-		if err := q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: name, ID: instanceID}); err != nil {
+		if _, err := q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: name, ID: instanceID}); err != nil {
 			return err
 		}
-		if err := q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
-			InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID,
-			ProvisionedAt: &started, ID: jobID,
-		}); err != nil {
-			return err
-		}
-		if err := q.SetJobRunner(ctx, dbgen.SetJobRunnerParams{RunnerName: name, StartedAt: &started, ID: jobID}); err != nil {
-			return err
+		// The same lifecycle a real job walks, through the ledger.
+		for _, m := range []jobMove{
+			{From: "queued", To: "provisioning", Event: "routed to " + h.backend, Set: func(q *dbgen.Queries) error {
+				return q.SetJobRoute(ctx, dbgen.SetJobRouteParams{BackendID: &bid, ID: jobID})
+			}},
+			{From: "provisioning", To: "runner_online", Event: h.backend + " · " + name, Set: func(q *dbgen.Queries) error {
+				return q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
+					InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID, ProvisionedAt: &started, ID: jobID,
+				})
+			}},
+			{From: "runner_online", To: "running", Event: name, Set: func(q *dbgen.Queries) error {
+				return q.SetJobRunner(ctx, dbgen.SetJobRunnerParams{RunnerName: name, StartedAt: &started, ID: jobID})
+			}},
+			{From: "running", To: "completed", Event: h.conclusion, Set: func(q *dbgen.Queries) error {
+				return q.SetJobConclusion(ctx, dbgen.SetJobConclusionParams{Conclusion: h.conclusion, FinishedAt: &finished, ID: jobID})
+			}},
+			{From: "completed", To: "cleaned", Note: "job completed", Set: func(q *dbgen.Queries) error {
+				return q.SetJobCleaned(ctx, dbgen.SetJobCleanedParams{CleanedAt: &cleaned, ID: jobID})
+			}},
+		} {
+			if ok, err := ledger.move(ctx, jobID, m); !ok || err != nil {
+				return fmt.Errorf("demo history %s→%s: %v", m.From, m.To, err)
+			}
 		}
 		cacheMode := "read-write"
 		if h.repo == "ashiknesin/playground" {
@@ -262,12 +315,6 @@ func seedDemoHistory(q *dbgen.Queries) error {
 			return err
 		}
 		if err := q.SetJobCacheResult(ctx, dbgen.SetJobCacheResultParams{CacheHit: &hit, ID: jobID}); err != nil {
-			return err
-		}
-		if err := q.SetJobConclusion(ctx, dbgen.SetJobConclusionParams{Conclusion: h.conclusion, FinishedAt: &finished, ID: jobID}); err != nil {
-			return err
-		}
-		if err := q.SetJobCleaned(ctx, dbgen.SetJobCleanedParams{CleanedAt: &cleaned, Note: "job completed", ID: jobID}); err != nil {
 			return err
 		}
 		// The history is over: the VM is long gone.

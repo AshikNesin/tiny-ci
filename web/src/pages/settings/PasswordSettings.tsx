@@ -5,7 +5,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@groo
 import { Form, FormField } from "@groot/ui/form";
 import { Input } from "@groot/ui/input";
 import { useAction } from "@groot/shell/lib/feedback";
-import { useAuthStore } from "@groot/shell/store/auth";
 import { tinyCi } from "@/lib/tinyCi";
 
 const schema = z
@@ -21,17 +20,15 @@ const schema = z
 
 /** Settings → Admin password: change the one password tiny-ci has. */
 export function PasswordSettings() {
-  const logout = useAuthStore((s) => s.logout);
   const change = useAction(
     (v: { current: string; next: string }) => tinyCi.changePassword(v.current, v.next),
     {
       success: {
         title: "Password changed",
-        description: "Sign in again with the new password.",
+        description: "Every other signed-in browser was signed out.",
       },
       errorTitle: "Could not change the password",
       fallback: "Unable to change the password",
-      onSuccess: () => void logout(),
     },
   );
 
@@ -42,7 +39,7 @@ export function PasswordSettings() {
           <KeyRound className="size-4" /> Admin password
         </CardTitle>
         <CardDescription>
-          The one password that signs in to this tiny-ci. Changing it signs you out everywhere.
+          The one password that signs in to this tiny-ci. Changing it signs out every other browser; this one stays signed in.
         </CardDescription>
       </CardHeader>
       <Form

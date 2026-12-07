@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,8 +46,18 @@ func (s *Server) handleV1Setup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "hash password")
 		return
 	}
-	if err := s.setConfig(r.Context(), "admin_password_hash", string(hash)); err != nil {
+	// The check above is a fast path; the claim is the decision. Two
+	// racing first-run requests must not both "win" with the later one
+	// silently replacing the earlier password.
+	claimed, err := dbgen.New(s.DB).ClaimConfig(r.Context(), dbgen.ClaimConfigParams{
+		Key: "admin_password_hash", Value: string(hash), UpdatedAt: time.Now(),
+	})
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if claimed == 0 {
+		writeErr(w, http.StatusForbidden, "the admin password is already set")
 		return
 	}
 	s.audit(r.Context(), "admin", "setup", "admin password set")
@@ -65,8 +76,12 @@ func (s *Server) handleV1Login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.validPassword(body.Password) {
-		time.Sleep(300 * time.Millisecond) // slow brute force
+	ok, wait := s.checkPassword(r, body.Password)
+	if wait > 0 {
+		writeThrottled(w, wait)
+		return
+	}
+	if !ok {
 		writeEnvelopeErr(w, http.StatusUnauthorized, "BAD_CREDENTIALS", "Wrong password.")
 		return
 	}
@@ -95,7 +110,12 @@ func (s *Server) handleV1ChangePassword(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.validPassword(body.Current) {
+	ok, wait := s.checkPassword(r, body.Current)
+	if wait > 0 {
+		writeThrottled(w, wait)
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusForbidden, "current password is wrong")
 		return
 	}
@@ -112,7 +132,18 @@ func (s *Server) handleV1ChangePassword(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
-	s.audit(r.Context(), "admin", "password.change", "")
+	// Every other session ends with the old password. This one stays: a
+	// fresh cookie would race the dashboard's background polls, which
+	// would see a revoked session and sign the user out.
+	current := ""
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		current = hashToken(c.Value)
+	}
+	if err := dbgen.New(s.DB).DeleteOtherSessions(r.Context(), current); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "password.change", "other sessions signed out")
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
@@ -121,43 +152,6 @@ func (s *Server) setConfig(ctx context.Context, key, value string) error {
 }
 
 // ---- jobs ----
-
-// jobRow is the Job wire type.
-type jobRow struct {
-	ID          int64      `json:"id"`
-	GithubJobID int64      `json:"githubJobId"`
-	Repo        string     `json:"repo"`
-	RunID       int64      `json:"runId"`
-	JobName     string     `json:"jobName"`
-	Profile     string     `json:"profile"`
-	State       string     `json:"state"`
-	Note        string     `json:"note"`
-	Backend     *string    `json:"backend"`
-	RunnerName  string     `json:"runnerName"`
-	Conclusion  string     `json:"conclusion"`
-	CacheMode   string     `json:"cacheMode"`
-	CacheHit    *int64     `json:"cacheHit"`
-	QueuedAt    *time.Time `json:"queuedAt"`
-	StartedAt   *time.Time `json:"startedAt"`
-	FinishedAt  *time.Time `json:"finishedAt"`
-	HtmlUrl     string     `json:"htmlUrl"`
-}
-
-func (s *Server) jobToRow(j dbgen.Job, backendNames map[int64]string) jobRow {
-	var backend *string
-	if j.BackendID != nil {
-		if name, ok := backendNames[*j.BackendID]; ok {
-			backend = &name
-		}
-	}
-	return jobRow{
-		ID: j.ID, GithubJobID: j.GithubJobID, Repo: j.FullName, RunID: j.RunID,
-		JobName: j.JobName, Profile: j.Profile, State: j.State, Note: j.Note,
-		Backend: backend, RunnerName: j.RunnerName, Conclusion: j.Conclusion,
-		CacheMode: j.CacheMode, CacheHit: j.CacheHit, QueuedAt: j.QueuedAt,
-		StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, HtmlUrl: j.HtmlUrl,
-	}
-}
 
 func (s *Server) backendNames(ctx context.Context) map[int64]string {
 	names := map[int64]string{}
@@ -192,15 +186,13 @@ func (s *Server) handleV1Jobs(w http.ResponseWriter, r *http.Request) {
 	names := s.backendNames(r.Context())
 	rows := make([]jobRow, 0, len(jobs))
 	for _, j := range jobs {
-		rows = append(rows, s.jobToRow(j, names))
+		rows = append(rows, toJobRow(j, names))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"jobs": rows,
-		"stats": map[string]int64{
-			"queued":    stats.Queued,
-			"active":    stats.Active,
-			"succeeded": stats.Succeeded,
-			"failed":    stats.Failed,
+		"stats": jobStatsRow{
+			Queued: stats.Queued, Active: stats.Active,
+			Succeeded: stats.Succeeded, Failed: stats.Failed,
 		},
 	})
 }
@@ -217,60 +209,19 @@ func (s *Server) handleV1JobDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no such job")
 		return
 	}
-	names := s.backendNames(r.Context())
-	var instance map[string]any
+	var inst *dbgen.Instance
 	if job.InstanceID != nil {
-		if inst, err := q.GetInstance(r.Context(), *job.InstanceID); err == nil {
-			instance = map[string]any{
-				"id": inst.ID, "externalId": inst.ExternalID, "state": inst.State,
-				"exitCode": inst.ExitCode, "createdAt": inst.CreatedAt, "destroyedAt": inst.DestroyedAt,
-			}
+		if row, err := q.GetInstance(r.Context(), *job.InstanceID); err == nil {
+			inst = &row
 		}
 	}
 	events, _ := q.ListJobEvents(r.Context(), id)
-	var labels []string
-	_ = json.Unmarshal([]byte(job.Labels), &labels)
-	evRows := make([]map[string]any, 0, len(events))
-	for _, e := range events {
-		evRows = append(evRows, map[string]any{"at": e.At, "state": e.State, "note": e.Note})
-	}
-	base := s.jobToRow(job, names)
-	writeJSON(w, http.StatusOK, map[string]any{"job": map[string]any{
-		"id": base.ID, "githubJobId": base.GithubJobID, "repo": base.Repo, "runId": base.RunID,
-		"jobName": base.JobName, "profile": base.Profile, "state": base.State, "note": base.Note,
-		"backend": base.Backend, "runnerName": base.RunnerName, "conclusion": base.Conclusion,
-		"cacheMode": base.CacheMode, "cacheHit": base.CacheHit, "queuedAt": base.QueuedAt,
-		"startedAt": base.StartedAt, "finishedAt": base.FinishedAt, "htmlUrl": base.HtmlUrl,
-		"labels":       labels,
-		"backendId":    job.BackendID,
-		"headBranch":   job.HeadBranch,
-		"event":        job.Event,
-		"forkFullName": job.ForkFullName,
-		"attempts":     job.Attempts,
-		"instance":     instance,
-		"events":       evRows,
-	}})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job": toJobDetail(job, s.backendNames(r.Context()), inst, events),
+	})
 }
 
 // ---- router ----
-
-type routeRow struct {
-	ID                  int64          `json:"id"`
-	Position            int64          `json:"position"`
-	MatchRepo           string         `json:"matchRepo"`
-	MatchVisibility     string         `json:"matchVisibility"`
-	MatchProfile        string         `json:"matchProfile"`
-	Backends            []routeBackend `json:"backends"`
-	OverflowWaitSeconds int64          `json:"overflowWaitSeconds"`
-}
-
-func (s *Server) routeToRow(rt dbgen.Route) routeRow {
-	return routeRow{
-		ID: rt.ID, Position: rt.Position, MatchRepo: rt.MatchRepo,
-		MatchVisibility: rt.MatchVisibility, MatchProfile: rt.MatchProfile,
-		Backends: parseRouteBackends(rt.BackendsJson), OverflowWaitSeconds: rt.OverflowWaitSeconds,
-	}
-}
 
 func (s *Server) handleV1Routes(w http.ResponseWriter, r *http.Request) {
 	q := dbgen.New(s.DB)
@@ -281,15 +232,13 @@ func (s *Server) handleV1Routes(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]routeRow, 0, len(routes))
 	for _, rt := range routes {
-		rows = append(rows, s.routeToRow(rt))
+		rows = append(rows, toRouteRow(rt))
 	}
 	// Backend briefs for the editor's selects.
-	brief := []map[string]any{}
+	brief := []routerBackendRow{}
 	backends, _ := q.ListBackends(r.Context())
 	for _, b := range backends {
-		brief = append(brief, map[string]any{
-			"id": b.ID, "name": b.Name, "kind": b.Kind, "arch": b.Arch, "slots": b.Slots,
-		})
+		brief = append(brief, routerBackendRow{ID: b.ID, Name: b.Name, Kind: b.Kind, Arch: b.Arch, Slots: b.Slots})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"routes": rows, "backends": brief})
 }
@@ -310,7 +259,7 @@ func (in routeBody) validate() error {
 		return errors.New("repository match must be owner/name, owner/* or empty")
 	}
 	if len(in.Backends) == 0 {
-		return errors.New("a rule needs at least one backend")
+		return errors.New("a rule needs at least one host")
 	}
 	if in.OverflowWaitSeconds < 0 || in.OverflowWaitSeconds > 3600 {
 		return errors.New("overflow wait must be 0–3600 seconds")
@@ -353,7 +302,7 @@ func (s *Server) handleV1CreateRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r.Context(), "admin", "route.create", in.MatchRepo)
 	s.scheduler.wakeNow()
-	writeJSON(w, http.StatusOK, map[string]any{"route": s.routeToRow(rt)})
+	writeJSON(w, http.StatusOK, map[string]any{"route": toRouteRow(rt)})
 }
 
 func (s *Server) handleV1UpdateRoute(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +336,7 @@ func (s *Server) handleV1UpdateRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r.Context(), "admin", "route.update", in.MatchRepo)
 	s.scheduler.wakeNow()
-	writeJSON(w, http.StatusOK, map[string]any{"route": s.routeToRow(rt)})
+	writeJSON(w, http.StatusOK, map[string]any{"route": toRouteRow(rt)})
 }
 
 func (s *Server) handleV1DeleteRoute(w http.ResponseWriter, r *http.Request) {
@@ -465,7 +414,7 @@ func (s *Server) allRoutes(q *dbgen.Queries, r *http.Request) map[string]any {
 	}
 	rows := make([]routeRow, 0, len(routes))
 	for _, rt := range routes {
-		rows = append(rows, s.routeToRow(rt))
+		rows = append(rows, toRouteRow(rt))
 	}
 	return map[string]any{"routes": rows}
 }
@@ -499,30 +448,9 @@ func (s *Server) handleV1Backends(w http.ResponseWriter, r *http.Request) {
 		inUse[inst.BackendID]++
 	}
 	agents, _ := q.ListAgents(r.Context())
-	out := make([]map[string]any, 0, len(rows))
+	out := make([]backendRow, 0, len(rows))
 	for _, b := range rows {
-		agentList := []map[string]any{}
-		if b.Kind == "agent" {
-			for _, a := range agents {
-				if a.BackendID != b.ID {
-					continue
-				}
-				agentList = append(agentList, map[string]any{
-					"id": a.ID, "name": a.Name, "online": a.Online != 0,
-					"lastSeenAt": a.LastSeenAt, "slots": a.Slots, "inUse": inUse[b.ID],
-					"version": a.Version, "vmTool": a.VmTool,
-				})
-			}
-		}
-		out = append(out, map[string]any{
-			"id": b.ID, "kind": b.Kind, "name": b.Name, "enabled": b.Enabled != 0,
-			"slots": b.Slots, "arch": b.Arch,
-			"health":        map[string]any{"state": b.HealthState, "note": b.HealthNote},
-			"inUse":         inUse[b.ID],
-			"spendCapCents": b.SpendCapCents, "spendCents": b.SpendCents,
-			"agents":   agentList,
-			"hasToken": b.SealedToken != nil && *b.SealedToken != "",
-		})
+		out = append(out, toBackendRow(b, inUse[b.ID], agents))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"backends": out})
 }
@@ -570,7 +498,7 @@ func (s *Server) handleV1CreateBackend(w http.ResponseWriter, r *http.Request) {
 	var sealed *string
 	if in.Kind == "exedev" {
 		if in.Token == "" {
-			writeErr(w, http.StatusBadRequest, "an exe.dev API token is required (ssh exe.dev ssh-key generate-api-key --cmds=new,ls,ssh,rm --tag=tiny-ci)")
+			writeErr(w, http.StatusBadRequest, "an exe.dev API token is required (ssh exe.dev ssh-key generate-api-key --cmds=new,cp,ls,ssh,rm --tag=tiny-ci)")
 			return
 		}
 		enc, err := encryptSecret([]byte(in.Token))
@@ -586,7 +514,7 @@ func (s *Server) handleV1CreateBackend(w http.ResponseWriter, r *http.Request) {
 		SpendCapCents: spendCap, SealedToken: sealed,
 	})
 	if err != nil {
-		writeErr(w, http.StatusConflict, "a backend with that name exists")
+		writeErr(w, http.StatusConflict, "a host with that name exists")
 		return
 	}
 	id, _ := res.LastInsertId()
@@ -622,7 +550,7 @@ func (s *Server) createJoinCode(ctx context.Context, backendID int64) (string, e
 func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad backend id")
+		writeErr(w, http.StatusBadRequest, "bad host id")
 		return
 	}
 	var in backendInput
@@ -633,11 +561,15 @@ func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 	q := dbgen.New(s.DB)
 	b, err := q.GetBackend(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "no such backend")
+		writeErr(w, http.StatusNotFound, "no such host")
 		return
 	}
-	if in.Name != "" {
-		b.Name = strings.TrimSpace(in.Name)
+	if name := strings.TrimSpace(in.Name); name != "" {
+		if len(name) > 60 {
+			writeErr(w, http.StatusBadRequest, "name is required (max 60 chars)")
+			return
+		}
+		b.Name = name
 	}
 	if in.Slots != nil && *in.Slots > 0 {
 		b.Slots = *in.Slots
@@ -686,27 +618,61 @@ func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// dropBackendFromRoutes removes a deleted backend from every rule.
+func (s *Server) dropBackendFromRoutes(ctx context.Context, q *dbgen.Queries, backendID int64) error {
+	rows, err := q.ListRoutes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rt := range rows {
+		list := parseRouteBackends(rt.BackendsJson)
+		before := len(list)
+		kept := list[:0]
+		for _, rb := range list {
+			if rb.BackendID != backendID {
+				kept = append(kept, rb)
+			}
+		}
+		if len(kept) == before {
+			continue
+		}
+		raw, _ := json.Marshal(kept)
+		if err := q.UpdateRoute(ctx, dbgen.UpdateRouteParams{
+			MatchRepo: rt.MatchRepo, MatchVisibility: rt.MatchVisibility, MatchProfile: rt.MatchProfile,
+			BackendsJson: string(raw), OverflowWaitSeconds: rt.OverflowWaitSeconds, ID: rt.ID,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleV1DeleteBackend(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad backend id")
+		writeErr(w, http.StatusBadRequest, "bad host id")
 		return
 	}
 	q := dbgen.New(s.DB)
 	// Refuse while instances are live on it.
 	instances, _ := q.ListLiveInstancesByBackend(r.Context(), id)
 	if len(instances) > 0 {
-		writeErr(w, http.StatusConflict, fmt.Sprintf("%d VMs are still live on this backend", len(instances)))
+		writeErr(w, http.StatusConflict, fmt.Sprintf("%d VMs are still live on this host", len(instances)))
 		return
 	}
 	b, err := q.GetBackend(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "no such backend")
+		writeErr(w, http.StatusNotFound, "no such host")
 		return
 	}
 	if err := q.DeleteBackend(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
+	}
+	// Rules keep working with their other backends; none points at a
+	// backend that no longer exists.
+	if err := s.dropBackendFromRoutes(r.Context(), q, id); err != nil {
+		slog.Error("backend delete: rules not updated", "backend", id, "error", err)
 	}
 	s.audit(r.Context(), "admin", "backend.delete", b.Name)
 	_ = s.scheduler.reloadBackends()
@@ -717,16 +683,16 @@ func (s *Server) handleV1DeleteBackend(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleV1JoinCode(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad backend id")
+		writeErr(w, http.StatusBadRequest, "bad host id")
 		return
 	}
 	b, err := dbgen.New(s.DB).GetBackend(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "no such backend")
+		writeErr(w, http.StatusNotFound, "no such host")
 		return
 	}
 	if b.Kind != "agent" {
-		writeErr(w, http.StatusBadRequest, "join codes exist for Mac backends only")
+		writeErr(w, http.StatusBadRequest, "join codes exist for Mac hosts only")
 		return
 	}
 	code, err := s.createJoinCode(r.Context(), id)
@@ -734,6 +700,7 @@ func (s *Server) handleV1JoinCode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
+	s.audit(r.Context(), "admin", "agent.join_code", b.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"code": code})
 }
 
@@ -745,14 +712,9 @@ func (s *Server) handleV1Profiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
-	out := make([]map[string]any, 0, len(rows))
+	out := make([]profileRow, 0, len(rows))
 	for _, p := range rows {
-		out = append(out, map[string]any{
-			"name": p.Name, "description": p.Description, "arch": p.Arch,
-			"cpu": p.Cpu, "memoryMb": p.MemoryMb, "diskGb": p.DiskGb,
-			"maxJobMinutes": p.MaxJobMinutes, "image": p.Image,
-			"runnerVersion": p.RunnerVersion, "builtAt": p.BuiltAt,
-		})
+		out = append(out, toProfileRow(p))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"profiles": out})
 }
@@ -913,14 +875,9 @@ func (s *Server) handleV1Caches(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	backends := s.backendNames(r.Context())
-	out := make([]map[string]any, 0, len(rows))
+	out := make([]cacheRow, 0, len(rows))
 	for _, c := range rows {
-		out = append(out, map[string]any{
-			"repoId": c.RepoID, "repo": c.FullName, "backendId": c.BackendID,
-			"backend": backends[c.BackendID], "location": c.Location,
-			"sizeBytes": c.SizeBytes, "hits": c.Hits, "misses": c.Misses,
-			"lastWriteAt": c.LastWriteAt, "lastUseAt": c.LastUseAt,
-		})
+		out = append(out, toCacheRow(c, backends))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"caches": out})
 }
@@ -951,30 +908,11 @@ func (s *Server) handleV1Repos(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
-	out := make([]map[string]any, 0, len(rows))
+	out := make([]repoRow, 0, len(rows))
 	for _, rp := range rows {
-		out = append(out, s.repoToJSON(rp))
+		out = append(out, toRepoRow(rp))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"repos": out})
-}
-
-func (s *Server) repoToJSON(rp dbgen.Repo) map[string]any {
-	var branches, profiles []string
-	_ = json.Unmarshal([]byte(rp.CacheWriteBranches), &branches)
-	_ = json.Unmarshal([]byte(rp.AllowedProfiles), &profiles)
-	if branches == nil {
-		branches = []string{}
-	}
-	if profiles == nil {
-		profiles = []string{}
-	}
-	return map[string]any{
-		"id": rp.ID, "fullName": rp.FullName, "visibility": rp.Visibility,
-		"forkPolicy": rp.ForkPolicy, "allowHost": rp.AllowHost != 0,
-		"cacheWriteBranches": branches, "allowedProfiles": profiles,
-		"concurrencyLimit": rp.ConcurrencyLimit, "defaultBranch": rp.DefaultBranch,
-		"updatedAt": rp.UpdatedAt,
-	}
 }
 
 func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
@@ -1038,28 +976,20 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r.Context(), "admin", "repo.update", rp.FullName)
 	s.scheduler.wakeNow()
-	writeJSON(w, http.StatusOK, s.repoToJSON(rp))
+	writeJSON(w, http.StatusOK, toRepoRow(rp))
 }
 
 // ---- github status ----
 
 func (s *Server) handleV1GithubStatus(w http.ResponseWriter, r *http.Request) {
-	out := map[string]any{
-		"connected":  false,
-		"appId":      nil,
-		"slug":       "",
-		"installUrl": "",
-		"baseUrlOk":  true,
-	}
-	if _, err := s.githubBaseURL(); err != nil {
-		out["baseUrlOk"] = false
-		out["baseUrlProblem"] = err.Error()
+	out := githubStatusRow{BaseURLOk: true}
+	// The demo's fake GitHub never calls back: its URL needs no checking.
+	if _, err := s.githubBaseURL(); err != nil && !s.demo {
+		out.BaseURLOk, out.BaseURLProblem = false, err.Error()
 	}
 	if app, err := dbgen.New(s.DB).GetGithubApp(r.Context()); err == nil {
-		out["connected"] = true
-		out["appId"] = app.AppID
-		out["slug"] = app.Slug
-		out["installUrl"] = s.githubWeb + "/apps/" + app.Slug + "/installations/new"
+		out.Connected, out.AppID, out.Slug = true, &app.AppID, app.Slug
+		out.InstallURL = s.githubWeb + "/apps/" + app.Slug + "/installations/new"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": out})
 }

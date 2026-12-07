@@ -29,7 +29,7 @@ jobs:
 | exe.dev backend client (create/start/destroy/list by tag) | ✅ code, ⏳ needs the spike |
 | Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ✅ OrbStack, ⏳ `container` CLI needs a Mac |
 | Fork PR policy, cache trust rule, public-repo placement (SEC-1) | ✅ |
-| Dashboard: Jobs / Router / Backends / Profiles / Caches / Repositories | ✅ |
+| Dashboard: Jobs / Router / Hosts / Profiles / Caches / Repositories | ✅ |
 | Missed-webhook redelivery (GH-4), installation/repo resync | ✅ |
 | Warm-image builds, cache data plane (APFS clones / S3 archives) | 🚧 phase 3 (PRD milestones) |
 | Real GitHub / exe.dev / macOS end-to-end | 🚧 phase-0 spike (see "What is not verified") |
@@ -48,7 +48,8 @@ Opens a dashboard at <http://localhost:9700> animated by the **real**
 pipeline — signed webhooks, routing, JIT minting against a fake GitHub,
 provisioning through a real in-process agent with fake VMs, teardown —
 just without GitHub, a Mac or exe.dev behind it. Sign in with
-`demo-password`.
+`demo-password`. The demo keeps its data in a scratch database in the OS
+temp dir unless you pass `-db`.
 
 ## For real
 
@@ -73,8 +74,8 @@ just without GitHub, a Mac or exe.dev behind it. Sign in with
    Administration read/write (repo-level runners need it — nothing on
    contents, PRs, issues, secrets or workflows).
 
-3. **Add backends** — Backends page: paste a scoped exe.dev API token
-   (`ssh exe.dev ssh-key generate-api-key --cmds=new,ls,ssh,rm --tag=tiny-ci`),
+3. **Add hosts** — Hosts page: paste a scoped exe.dev API token
+   (`ssh exe.dev ssh-key generate-api-key --cmds=new,cp,ls,ssh,rm --tag=tiny-ci`),
    or add a Mac and run the join command it shows you once:
 
    ```

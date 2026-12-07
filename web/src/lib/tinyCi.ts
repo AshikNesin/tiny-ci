@@ -14,6 +14,7 @@ import type {
   RepoRow,
   Route,
   RouteInput,
+  RouterBackend,
 } from "./types";
 
 /**
@@ -33,15 +34,6 @@ export interface JobsResponse {
 
 export interface JobDetailResponse {
   job: JobDetail;
-}
-
-/** The backend picker list the router endpoint carries alongside the rules. */
-export interface RouterBackend {
-  id: number;
-  name: string;
-  kind: "exedev" | "agent";
-  arch: "arm64" | "amd64" | "either";
-  slots: number;
 }
 
 export interface RouterResponse {
@@ -65,16 +57,11 @@ export interface BackendResponse {
  */
 export type BackendPatch = Partial<BackendInput> & { enabled?: boolean };
 
-/**
- * GET /github's payload: the contract's GithubStatus, plus the reachability
- * note the server adds when its public base URL is not usable for a GitHub
- * App (present only when something is wrong).
- */
 export interface GithubStatusResponse {
-  status: GithubStatus & { baseUrlOk?: boolean; baseUrlProblem?: string };
+  status: GithubStatus;
 }
 
-export type GithubStatusInfo = GithubStatusResponse["status"];
+export type GithubStatusInfo = GithubStatus;
 
 // ---- query keys, one place: actions invalidate these ----
 

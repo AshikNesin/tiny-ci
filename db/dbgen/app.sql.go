@@ -61,6 +61,29 @@ func (q *Queries) AgentHello(ctx context.Context, arg AgentHelloParams) error {
 	return err
 }
 
+const claimConfig = `-- name: ClaimConfig :execrows
+INSERT INTO config (key, value, updated_at) VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+WHERE config.value = ''
+`
+
+type ClaimConfigParams struct {
+	Key       string    `json:"key"`
+	Value     string    `json:"value"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Sets a config value only if it is unset or empty: first-run setup
+// claims the admin password atomically, so of two racing requests exactly
+// one wins (0 rows = someone else did).
+func (q *Queries) ClaimConfig(ctx context.Context, arg ClaimConfigParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimConfig, arg.Key, arg.Value, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const claimGithubFlow = `-- name: ClaimGithubFlow :execrows
 DELETE FROM github_flows WHERE state = ? AND binding = ? AND kind = ? AND expires_at > ?
 `
@@ -279,6 +302,15 @@ func (q *Queries) DeleteCache(ctx context.Context, arg DeleteCacheParams) error 
 	return err
 }
 
+const deleteDelivery = `-- name: DeleteDelivery :exec
+DELETE FROM deliveries WHERE id = ?
+`
+
+func (q *Queries) DeleteDelivery(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, deleteDelivery, id)
+	return err
+}
+
 const deleteExpiredGithubFlows = `-- name: DeleteExpiredGithubFlows :exec
 DELETE FROM github_flows WHERE expires_at <= ?
 `
@@ -321,6 +353,15 @@ DELETE FROM github_flows
 
 func (q *Queries) DeleteGithubFlows(ctx context.Context) error {
 	_, err := q.db.ExecContext(ctx, deleteGithubFlows)
+	return err
+}
+
+const deleteOtherSessions = `-- name: DeleteOtherSessions :exec
+DELETE FROM sessions WHERE token_hash != ?
+`
+
+func (q *Queries) DeleteOtherSessions(ctx context.Context, tokenHash string) error {
+	_, err := q.db.ExecContext(ctx, deleteOtherSessions, tokenHash)
 	return err
 }
 
@@ -374,6 +415,17 @@ DELETE FROM sessions WHERE token_hash = ?
 func (q *Queries) DeleteSession(ctx context.Context, tokenHash string) error {
 	_, err := q.db.ExecContext(ctx, deleteSession, tokenHash)
 	return err
+}
+
+const deliverySeen = `-- name: DeliverySeen :one
+SELECT COUNT(*) FROM deliveries WHERE id = ?
+`
+
+func (q *Queries) DeliverySeen(ctx context.Context, id string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, deliverySeen, id)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const getAgentByToken = `-- name: GetAgentByToken :one
@@ -613,6 +665,38 @@ INSERT OR IGNORE INTO deliveries (id) VALUES (?)
 // webhook delivery dedupe
 func (q *Queries) InsertDelivery(ctx context.Context, id string) (int64, error) {
 	result, err := q.db.ExecContext(ctx, insertDelivery, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const insertGithubApp = `-- name: InsertGithubApp :execrows
+INSERT INTO github_app (id, app_id, slug, client_id, client_secret, private_key, webhook_secret)
+VALUES (1, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO NOTHING
+`
+
+type InsertGithubAppParams struct {
+	AppID         int64  `json:"app_id"`
+	Slug          string `json:"slug"`
+	ClientID      string `json:"client_id"`
+	ClientSecret  string `json:"client_secret"`
+	PrivateKey    string `json:"private_key"`
+	WebhookSecret string `json:"webhook_secret"`
+}
+
+// Insert-only: a connected app is replaced only by disconnecting first,
+// so two racing manifest callbacks cannot overwrite each other's key.
+func (q *Queries) InsertGithubApp(ctx context.Context, arg InsertGithubAppParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertGithubApp,
+		arg.AppID,
+		arg.Slug,
+		arg.ClientID,
+		arg.ClientSecret,
+		arg.PrivateKey,
+		arg.WebhookSecret,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -1221,35 +1305,6 @@ func (q *Queries) UpdateRoute(ctx context.Context, arg UpdateRouteParams) error 
 	return err
 }
 
-const upsertGithubApp = `-- name: UpsertGithubApp :execresult
-INSERT INTO github_app (id, app_id, slug, client_id, client_secret, private_key, webhook_secret)
-VALUES (1, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET
-    app_id = excluded.app_id, slug = excluded.slug, client_id = excluded.client_id,
-    client_secret = excluded.client_secret, private_key = excluded.private_key,
-    webhook_secret = excluded.webhook_secret, updated_at = CURRENT_TIMESTAMP
-`
-
-type UpsertGithubAppParams struct {
-	AppID         int64  `json:"app_id"`
-	Slug          string `json:"slug"`
-	ClientID      string `json:"client_id"`
-	ClientSecret  string `json:"client_secret"`
-	PrivateKey    string `json:"private_key"`
-	WebhookSecret string `json:"webhook_secret"`
-}
-
-func (q *Queries) UpsertGithubApp(ctx context.Context, arg UpsertGithubAppParams) (sql.Result, error) {
-	return q.db.ExecContext(ctx, upsertGithubApp,
-		arg.AppID,
-		arg.Slug,
-		arg.ClientID,
-		arg.ClientSecret,
-		arg.PrivateKey,
-		arg.WebhookSecret,
-	)
-}
-
 const upsertInstallation = `-- name: UpsertInstallation :execresult
 
 INSERT INTO installations (id, account_login, account_type) VALUES (?, ?, ?)
@@ -1271,8 +1326,8 @@ func (q *Queries) UpsertInstallation(ctx context.Context, arg UpsertInstallation
 
 const upsertRepo = `-- name: UpsertRepo :execresult
 
-INSERT INTO repos (id, installation_id, full_name, owner, name, visibility, default_branch)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO repos (id, installation_id, full_name, owner, name, visibility, default_branch, fork_policy)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     installation_id = excluded.installation_id, full_name = excluded.full_name,
     owner = excluded.owner, name = excluded.name, visibility = excluded.visibility,
@@ -1287,9 +1342,12 @@ type UpsertRepoParams struct {
 	Name           string `json:"name"`
 	Visibility     string `json:"visibility"`
 	DefaultBranch  string `json:"default_branch"`
+	ForkPolicy     string `json:"fork_policy"`
 }
 
 // repositories
+// fork_policy is set on first insert only (its default depends on the
+// visibility, PRD 7); after that it is the admin's setting.
 func (q *Queries) UpsertRepo(ctx context.Context, arg UpsertRepoParams) (sql.Result, error) {
 	return q.db.ExecContext(ctx, upsertRepo,
 		arg.ID,
@@ -1299,5 +1357,6 @@ func (q *Queries) UpsertRepo(ctx context.Context, arg UpsertRepoParams) (sql.Res
 		arg.Name,
 		arg.Visibility,
 		arg.DefaultBranch,
+		arg.ForkPolicy,
 	)
 }

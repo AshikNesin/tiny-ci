@@ -145,3 +145,20 @@ func TestWebhookHandlesAutomaticEvents(t *testing.T) {
 		t.Fatalf("installation 777 not recorded: %v", rows)
 	}
 }
+
+func TestDeliveriesToRetry(t *testing.T) {
+	list := []appDelivery{ // newest first
+		{ID: 9, GUID: "a", StatusCode: 200}, // a: redelivered OK
+		{ID: 8, GUID: "a", StatusCode: 500},
+		{ID: 7, GUID: "b", StatusCode: 502}, // b: retry the newest attempt
+		{ID: 6, GUID: "b", StatusCode: 500},
+		{ID: 5, GUID: "c", StatusCode: 500}, // c: failed 3 times, leave it
+		{ID: 4, GUID: "c", StatusCode: 500},
+		{ID: 3, GUID: "c", StatusCode: 500},
+		{ID: 2, GUID: "d", StatusCode: 500}, // d: tiny-ci processed it
+	}
+	got := deliveriesToRetry(list, func(g string) bool { return g == "d" })
+	if len(got) != 1 || got[0] != 7 {
+		t.Fatalf("got %v, want [7]", got)
+	}
+}

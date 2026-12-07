@@ -161,7 +161,18 @@ func newTestEnv(t *testing.T) *testEnv {
 	s.githubWeb = gh.URL
 	t.Cleanup(s.Stop)
 
-	// App row with a real RSA key (the client signs JWTs from it).
+	seedTestApp(t, s)
+
+	env := &testEnv{Server: s, t: t, gh: gh, webhookSecret: testWebhookSecret}
+	env.mux = s.routes()
+	s.Start() // scheduler loops
+	return env
+}
+
+// seedTestApp registers a GitHub App with a real RSA key (the client
+// signs JWTs from it).
+func seedTestApp(t *testing.T, s *Server) {
+	t.Helper()
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	sealedKey, err := encryptSecret(pemBytes)
@@ -172,18 +183,11 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
-	q := dbgen.New(s.DB)
-	if _, err := q.UpsertGithubApp(ctx, dbgen.UpsertGithubAppParams{
+	if _, err := dbgen.New(s.DB).InsertGithubApp(context.Background(), dbgen.InsertGithubAppParams{
 		AppID: 42, Slug: "tiny-ci-test", PrivateKey: sealedKey, WebhookSecret: sealedWebhook,
 	}); err != nil {
 		t.Fatal(err)
 	}
-
-	env := &testEnv{Server: s, t: t, gh: gh, webhookSecret: testWebhookSecret}
-	env.mux = s.routes()
-	s.Start() // scheduler loops
-	return env
 }
 
 // seedRepo installs a repository with per-repo settings.
@@ -196,8 +200,8 @@ func (e *testEnv) seedRepo(fullName, visibility, forkPolicy, defaultBranch strin
 		e.t.Fatal(err)
 	}
 	repoID := int64(700 + len(fullName))
-	if _, err := q.UpsertRepo(context.Background(), dbgen.UpsertRepoParams{
-		ID: repoID, InstallationID: 123, FullName: fullName, Owner: parts[0], Name: parts[1],
+	if err := upsertRepo(context.Background(), q, 123, githubRepo{
+		ID: repoID, FullName: fullName, Owner: parts[0], Name: parts[1],
 		Visibility: visibility, DefaultBranch: defaultBranch,
 	}); err != nil {
 		e.t.Fatal(err)
@@ -248,7 +252,7 @@ func (e *testEnv) seedFakeBackend(name string, slots int, opt fake.Options) int6
 	if opt.Slots == 0 {
 		opt.Slots = slots
 	}
-	e.Server.scheduler.backends[id] = fake.New(opt) // injected before reload sees it
+	e.Server.scheduler.backends.pin(id, fake.New(opt)) // injected before reload sees it
 	return id
 }
 
@@ -719,7 +723,7 @@ func TestProvisionFailureHealth(t *testing.T) {
 	// is cleared to simulate its expiry (the routing gate is tested, not
 	// the clock).
 	env.scheduler.mu.Lock()
-	env.scheduler.backends[beID] = fake.New(fake.Options{RunSeconds: 1, Slots: 4})
+	env.scheduler.backends.pin(beID, fake.New(fake.Options{RunSeconds: 1, Slots: 4}))
 	delete(env.scheduler.cooldownUntil, beID)
 	env.scheduler.mu.Unlock()
 	env.pollJob(9001, "runner_online")
@@ -733,4 +737,30 @@ func TestProvisionFailureHealth(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatal("backend health never recovered after a successful provision")
+}
+
+// A busy first backend holds the job for the rule's overflow wait, then it
+// overflows (PRD §5) — waiting_since must be stamped for this to elapse.
+func TestOverflowWaitElapses(t *testing.T) {
+	env := newTestEnv(t)
+	repo := env.seedRepo("acme/busy", "private", "", "main")
+	env.seedProfile("default", "either")
+	first := env.seedFakeBackend("first", 1, fake.Options{RunSeconds: 600})
+	second := env.seedFakeBackend("second", 4, fake.Options{RunSeconds: 600})
+	env.seedRoute("", "private", "", []int64{first, second}, 3)
+	env.gh.addRun(8201, runContext{Event: "push", HeadBranch: "main", TargetFullName: "acme/busy"})
+	env.gh.addRun(8202, runContext{Event: "push", HeadBranch: "main", TargetFullName: "acme/busy"})
+
+	env.sendJob("queued", 9201, repo, []string{"tiny-ci"}, nil)
+	if j := env.pollJob(9201, "runner_online"); j.BackendID == nil || *j.BackendID != first {
+		t.Fatalf("first job on the first backend: %+v", j.BackendID)
+	}
+	env.sendJob("queued", 9202, repo, []string{"tiny-ci"}, nil)
+	waiting := env.pollJob(9202, "waiting")
+	if waiting.WaitingSince == nil || !strings.Contains(waiting.Note, "overflow") {
+		t.Fatalf("expected an overflow wait with waiting_since set: %q %v", waiting.Note, waiting.WaitingSince)
+	}
+	if j := env.pollJob(9202, "runner_online"); j.BackendID == nil || *j.BackendID != second {
+		t.Fatalf("after the wait the job overflows to the second backend: %+v", j.BackendID)
+	}
 }

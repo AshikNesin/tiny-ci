@@ -81,7 +81,7 @@ func newOrbstackTool() cliTool {
 	return cliTool{
 		name: "orbstack",
 		bin:  docker,
-		runArgs: func(spec backend.Spec) ([]string, []string) {
+		runArgs: func(spec backend.Spec, _ string) ([]string, []string) {
 			return orbstackRunArgs(host, spec)
 		},
 		list: func(ctx context.Context) ([]string, error) {

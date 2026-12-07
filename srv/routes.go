@@ -1,6 +1,29 @@
 package srv
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
+
+// handler is what Serve listens with: the route table behind the security
+// headers every response carries.
+func (s *Server) handler() http.Handler {
+	routes := s.routes()
+	https := strings.HasPrefix(s.baseURL, "https://")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		// The dashboard holds admin controls: never framed (clickjacking),
+		// no plugins, no <base> rewrites.
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
+		if https {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		routes.ServeHTTP(w, r)
+	})
+}
 
 // routes is the single canonical route table, used by Serve and by tests.
 // Registration happens only here; the handlers live in the api_*.go /

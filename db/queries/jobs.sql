@@ -46,23 +46,24 @@ SELECT * FROM jobs WHERE state IN (sqlc.slice('states')) ORDER BY id;
 -- name: ListJobsInStates :many
 SELECT * FROM jobs WHERE state IN (sqlc.slice('states')) ORDER BY id DESC LIMIT ?;
 
--- name: SetJobState :exec
-UPDATE jobs SET state = ?, note = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;
+-- The job ledger (srv/ledger.go) is the only writer of jobs.state. A
+-- transition is a compare-and-set on the state the caller saw: a job that
+-- moved on meanwhile (completed, requeued) is never pulled back.
+-- name: TransitionJob :execrows
+UPDATE jobs SET state = sqlc.arg(to_state), note = sqlc.arg(note), updated_at = CURRENT_TIMESTAMP
+WHERE id = sqlc.arg(id) AND state = sqlc.arg(from_state);
 
 -- name: SetJobRoute :exec
-UPDATE jobs SET backend_id = ?, route_id = ?, waiting_since = NULL,
-    state = 'provisioning', note = '', updated_at = CURRENT_TIMESTAMP WHERE id = ?;
+UPDATE jobs SET backend_id = ?, route_id = ?, waiting_since = NULL WHERE id = ?;
 
--- name: SetJobWaiting :exec
-UPDATE jobs SET state = 'waiting', note = ?, waiting_since = COALESCE(waiting_since, ?),
-    updated_at = CURRENT_TIMESTAMP WHERE id = ?;
+-- name: SetJobWaitingSince :exec
+UPDATE jobs SET waiting_since = COALESCE(waiting_since, ?) WHERE id = ?;
 
 -- name: SetJobProvisioned :exec
-UPDATE jobs SET instance_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ?,
-    state = 'runner_online', updated_at = CURRENT_TIMESTAMP WHERE id = ?;
+UPDATE jobs SET instance_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ? WHERE id = ?;
 
 -- name: SetJobRunner :exec
-UPDATE jobs SET runner_name = ?, started_at = ?, state = 'running', updated_at = CURRENT_TIMESTAMP WHERE id = ?;
+UPDATE jobs SET runner_name = ?, started_at = ? WHERE id = ?;
 
 -- name: SetJobRunContext :exec
 UPDATE jobs SET head_branch = ?, event = ?, fork_full_name = ? WHERE id = ?;
@@ -71,13 +72,13 @@ UPDATE jobs SET head_branch = ?, event = ?, fork_full_name = ? WHERE id = ?;
 UPDATE jobs SET cache_mode = ? WHERE id = ?;
 
 -- name: SetJobConclusion :exec
-UPDATE jobs SET conclusion = ?, finished_at = ?, state = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?;
+UPDATE jobs SET conclusion = ?, finished_at = ? WHERE id = ?;
 
 -- name: SetJobCacheResult :exec
 UPDATE jobs SET cache_hit = ? WHERE id = ?;
 
 -- name: SetJobCleaned :exec
-UPDATE jobs SET state = 'cleaned', cleaned_at = ?, note = ? WHERE id = ?;
+UPDATE jobs SET cleaned_at = ? WHERE id = ?;
 
 -- name: SetJobAttempts :exec
 UPDATE jobs SET attempts = ? WHERE id = ?;
@@ -118,8 +119,11 @@ SELECT * FROM instances WHERE state != 'destroyed' ORDER BY id;
 -- name: ListLiveInstancesByBackend :many
 SELECT * FROM instances WHERE backend_id = ? AND state != 'destroyed';
 
--- name: SetInstanceRunning :exec
-UPDATE instances SET state = 'running', external_id = ? WHERE id = ?;
+-- name: SetInstanceRunning :execrows
+UPDATE instances SET state = 'running', external_id = ? WHERE id = ? AND state = 'provisioning';
+
+-- name: SetInstanceExternalID :exec
+UPDATE instances SET external_id = ? WHERE id = ?;
 
 -- name: SetInstanceRunner :exec
 UPDATE instances SET runner_name = ? WHERE id = ?;

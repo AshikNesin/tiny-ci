@@ -37,6 +37,9 @@ type Server struct {
 	scheduler *scheduler
 	hub       *agentHub
 
+	// loginLimiter throttles wrong admin passwords per client (ratelimit.go).
+	loginLimiter *attemptLimiter
+
 	// demo mode: a fake GitHub and fake VMs animate the dashboard (dev.go).
 	demo bool
 }
@@ -52,12 +55,14 @@ type Options struct {
 
 func New(opt Options) (*Server, error) {
 	s := &Server{
-		Hostname:  opt.Hostname,
-		baseURL:   opt.BaseURL,
-		uiFS:      opt.UI,
-		demo:      opt.Demo,
-		githubAPI: defaultGithubAPI,
-		githubWeb: defaultGithubWeb,
+		Hostname: opt.Hostname,
+		baseURL:  opt.BaseURL,
+		uiFS:     opt.UI,
+		demo:     opt.Demo,
+		// 5 wrong passwords in a row, then one more every 12 s.
+		loginLimiter: newAttemptLimiter(5, 12*time.Second),
+		githubAPI:    defaultGithubAPI,
+		githubWeb:    defaultGithubWeb,
 		githubHTTP: &http.Client{
 			Timeout:       15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -113,5 +118,14 @@ func (s *Server) Serve(addr string) error {
 		stype = "demo (fake GitHub + fake VMs)"
 	}
 	slog.Info("starting tiny-ci", "addr", addr, "backends", stype, "base-url", s.baseURL)
-	return http.ListenAndServe(addr, s.routes())
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: s.handler(),
+		// Bound slow clients; no read/write deadline because the agent
+		// WebSocket is long-lived.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+	}
+	return srv.ListenAndServe()
 }

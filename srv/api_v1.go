@@ -57,6 +57,10 @@ var adminUser = sessionUser{ID: 1, Email: "admin", Name: "Admin"}
 // v1 guards a session-only route: same-origin check, session cookie.
 func (s *Server) v1(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !sameOrigin(r) {
+			writeEnvelopeErr(w, http.StatusForbidden, "FORBIDDEN", "cross-site request refused")
+			return
+		}
 		if !s.validSession(r) {
 			writeEnvelopeErr(w, http.StatusUnauthorized, "SESSION_INVALID", "Your session has expired. Sign in again.")
 			return

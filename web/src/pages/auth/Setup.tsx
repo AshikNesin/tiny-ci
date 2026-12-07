@@ -41,7 +41,7 @@ export function Setup() {
     try {
       await setup(password);
       toast.success("tiny-ci ready", {
-        description: "Connect GitHub and add a backend to run your first job.",
+        description: "Connect GitHub and add a host to run your first job.",
       });
       navigate("/jobs", { replace: true });
     } catch (error) {

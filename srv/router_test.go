@@ -99,6 +99,10 @@ func TestRouteOverflowWait(t *testing.T) {
 	if !strings.Contains(d.Reason, "Mac mini full") || !strings.Contains(d.Reason, "overflow") {
 		t.Fatalf("overflow reason missing: %q", d.Reason)
 	}
+	// The countdown is measured from the input clock, not the wall clock.
+	if !strings.Contains(d.Reason, "in 50s") {
+		t.Fatalf("countdown should be 50s: %q", d.Reason)
+	}
 
 	// After the wait: overflow to exe.dev.
 	d = route(routeInput{Job: job, Rules: rules, Backends: busy, Now: baseNow.Add(61 * time.Second), WaitingSince: waitingSince})
@@ -145,6 +149,40 @@ func TestRouteEligibility(t *testing.T) {
 		}
 	})
 
+	// PRD §7: a fork PR under the sandbox policy runs on exe.dev only —
+	// in a private repo, and even when a public repo allows the Mac.
+	for _, tc := range []struct {
+		name        string
+		visibility  string
+		allowOnHost bool
+	}{
+		{"sandboxed fork in a private repo skips the Mac", "private", false},
+		{"sandboxed fork ignores the public repo's host switch", "public", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := jobForRoute{
+				RepoFullName: "acme/x", Visibility: tc.visibility, Profile: "default", ProfileArch: "either",
+				RepoAllowedOnHost: tc.allowOnHost, SandboxedFork: true,
+			}
+			macOnly := map[int64]backendSnapshot{20: snap(20, "Mac mini", "agent", "arm64", 3, true, false, true, true)}
+			d := route(routeInput{Job: job, Rules: []routeRule{rule}, Backends: macOnly, Now: baseNow})
+			if d.Chosen {
+				t.Fatal("a sandboxed fork PR must not land on an agent backend")
+			}
+			if !strings.Contains(d.Reason, "does not take fork PRs") {
+				t.Fatalf("reason: %q", d.Reason)
+			}
+			withExe := map[int64]backendSnapshot{
+				20: macOnly[20],
+				30: snap(30, "exe.dev", "exedev", "either", 3, true, true, true, true),
+			}
+			d = route(routeInput{Job: job, Rules: []routeRule{rule}, Backends: withExe, Now: baseNow})
+			if !d.Chosen || d.BackendID != 30 {
+				t.Fatalf("a sandboxed fork PR goes to exe.dev: %+v", d)
+			}
+		})
+	}
+
 	t.Run("disabled, unhealthy and spent backends are skipped", func(t *testing.T) {
 		d := route(routeInput{
 			Job: job, Rules: []routeRule{{ID: 1, Backends: []routeBackend{{BackendID: 20}, {BackendID: 30}, {BackendID: 40}}}},
@@ -190,7 +228,7 @@ func TestRouteMissingBackend(t *testing.T) {
 	if d.Chosen {
 		t.Fatal("must wait, not choose")
 	}
-	if !strings.Contains(d.Reason, "backend 77 not found") {
+	if !strings.Contains(d.Reason, "host 77 not found") {
 		t.Fatalf("reason: %q", d.Reason)
 	}
 }

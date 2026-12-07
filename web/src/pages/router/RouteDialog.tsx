@@ -23,7 +23,8 @@ import {
 } from "@groot/ui/select";
 import { Text, monoClass } from "@groot/ui/typography";
 import { useAction } from "@groot/shell/lib/feedback";
-import { keys, tinyCi, type RouterBackend } from "@/lib/tinyCi";
+import { keys, tinyCi } from "@/lib/tinyCi";
+import type { RouterBackend } from "@/lib/types";
 import type { Route, RouteInput } from "@/lib/types";
 
 const schema = z.object({
@@ -123,9 +124,14 @@ export function RouteDialog({
   const onOpen = (next: boolean) => {
     setOpen(next);
     if (next) {
-      // Reset the backend rows from the rule (or none to pick from scratch).
+      // Reset the backend rows from the rule; a new rule starts with the
+      // first backend so it can be saved straight away.
+      if (!route) {
+        setRows(backends.length ? [{ ...backends[0], slots: 0 }] : []);
+        return;
+      }
       setRows(
-        (route?.backends ?? []).map((rb) => {
+        route.backends.map((rb) => {
           const backend = backends.find((b) => b.id === rb.backendId);
           return backend
             ? { ...backend, slots: rb.slots }
@@ -158,7 +164,7 @@ export function RouteDialog({
             <RouteIcon className="size-4" /> {editing ? "Edit rule" : "Add rule"}
           </DialogTitle>
           <DialogDescription>
-            The first matching rule wins. Within a rule, backends are tried in order until one has
+            The first matching rule wins. Within a rule, hosts are tried in order until one has
             a free slot.
           </DialogDescription>
         </DialogHeader>
@@ -183,29 +189,29 @@ export function RouteDialog({
                 </>
               }
             >
-              <Input placeholder="ashiknesin/*" autoComplete="off" spellCheck={false} className="font-mono" />
+              <Input placeholder="any repository" autoComplete="off" spellCheck={false} className="font-mono" />
             </FormField>
             <FormField name="matchProfile" label="Profile" hint="Empty matches any profile.">
-              <Input placeholder="large" autoComplete="off" spellCheck={false} className="font-mono" />
+              <Input placeholder="any profile" autoComplete="off" spellCheck={false} className="font-mono" />
             </FormField>
           </div>
           <VisibilitySelect />
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <Label>Backends, in order</Label>
+              <Label>Hosts, in order</Label>
               <Button type="button" variant="outline" size="sm" onClick={addRow} disabled={!backends.length}>
                 <Plus />
-                Add backend
+                Add host
               </Button>
             </div>
             {!backends.length ? (
               <Text tone="muted" className="block">
-                Add a backend first: a rule needs somewhere to send jobs.
+                Add a host first: a rule needs somewhere to send jobs.
               </Text>
             ) : !rows.length ? (
               <Text tone="muted" className="block">
-                Add at least one backend to this rule.
+                Add at least one host to this rule.
               </Text>
             ) : (
               <div className="space-y-2">
@@ -226,7 +232,9 @@ export function RouteDialog({
                         )
                       }
                     >
-                      <SelectTrigger className="flex-1" aria-label={`Backend ${i + 1}`} />
+                      <SelectTrigger className="flex-1" aria-label={`Host ${i + 1}`}>
+                        <SelectValue placeholder="Choose a host" />
+                      </SelectTrigger>
                       <SelectContent>
                         {backends.map((b) => (
                           <SelectItem key={b.id} value={String(b.id)}>
@@ -267,7 +275,7 @@ export function RouteDialog({
                   </div>
                 ))}
                 <Text variant="meta" className="block">
-                  Slots override the backend's own limit for this rule; 0 keeps the backend
+                  Slots override the host's own limit for this rule; 0 keeps the host
                   default.
                 </Text>
               </div>
@@ -277,7 +285,7 @@ export function RouteDialog({
           <FormField
             name="overflowWaitSeconds"
             label="Overflow wait (seconds)"
-            description="How long the job waits for the first backend before trying the next."
+            description="How long the job waits for the first host before trying the next."
             hint="0 overflows immediately."
           >
             <Input type="number" min={0} />

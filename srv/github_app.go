@@ -47,7 +47,7 @@ func (s *Server) githubBaseURL() (string, error) {
 	base := strings.TrimRight(s.baseURL, "/")
 	u, err := url.Parse(base)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || isLocalhost(u.Host) {
-		return "", fmt.Errorf("set TINY_CI_BASE_URL to this control plane's public https URL before connecting GitHub (it is %q)", s.baseURL)
+		return "", fmt.Errorf("start tiny-ci with -base-url (or TINY_CI_BASE_URL) set to its public https URL before connecting GitHub; it is %q", s.baseURL)
 	}
 	return base, nil
 }
@@ -235,13 +235,18 @@ func (s *Server) completeGithubManifest(r *http.Request) error {
 	if err != nil {
 		return fmt.Errorf("store the webhook secret: %w", err)
 	}
-	if _, err := q.UpsertGithubApp(ctx, dbgen.UpsertGithubAppParams{
+	n, err := q.InsertGithubApp(ctx, dbgen.InsertGithubAppParams{
 		AppID: conv.ID, Slug: conv.Slug, ClientID: conv.ClientID,
 		ClientSecret: "", PrivateKey: sealedKey, WebhookSecret: sealedWebhook,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
+	if n == 0 {
+		return errors.New("a GitHub App is already connected")
+	}
 	s.githubTokens.clear()
+	s.audit(ctx, "admin", "github.connect", fmt.Sprintf("app %s (%d)", conv.Slug, conv.ID))
 	return nil
 }
 
@@ -279,7 +284,8 @@ func (s *Server) completeGithubInstall(r *http.Request) error {
 	}
 	for _, inst := range installations {
 		if inst.ID == id {
-			s.scheduler.syncGithub()
+			s.audit(r.Context(), "admin", "github.install", fmt.Sprintf("installation %d", id))
+			s.scheduler.syncGithub() // the browser lands on Settings: show the repos now
 			return nil
 		}
 	}

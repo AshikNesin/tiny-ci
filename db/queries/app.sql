@@ -7,6 +7,14 @@ SELECT value FROM config WHERE key = ?;
 INSERT INTO config (key, value, updated_at) VALUES (?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
 
+-- Sets a config value only if it is unset or empty: first-run setup
+-- claims the admin password atomically, so of two racing requests exactly
+-- one wins (0 rows = someone else did).
+-- name: ClaimConfig :execrows
+INSERT INTO config (key, value, updated_at) VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+WHERE config.value = '';
+
 -- sessions
 
 -- name: CreateSession :exec
@@ -18,6 +26,9 @@ SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?;
 -- name: DeleteSession :exec
 DELETE FROM sessions WHERE token_hash = ?;
 
+-- name: DeleteOtherSessions :exec
+DELETE FROM sessions WHERE token_hash != ?;
+
 -- name: DeleteExpiredSessions :exec
 DELETE FROM sessions WHERE expires_at <= ?;
 
@@ -26,13 +37,12 @@ DELETE FROM sessions WHERE expires_at <= ?;
 -- name: GetGithubApp :one
 SELECT * FROM github_app WHERE id = 1;
 
--- name: UpsertGithubApp :execresult
+-- Insert-only: a connected app is replaced only by disconnecting first,
+-- so two racing manifest callbacks cannot overwrite each other's key.
+-- name: InsertGithubApp :execrows
 INSERT INTO github_app (id, app_id, slug, client_id, client_secret, private_key, webhook_secret)
 VALUES (1, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET
-    app_id = excluded.app_id, slug = excluded.slug, client_id = excluded.client_id,
-    client_secret = excluded.client_secret, private_key = excluded.private_key,
-    webhook_secret = excluded.webhook_secret, updated_at = CURRENT_TIMESTAMP;
+ON CONFLICT(id) DO NOTHING;
 
 -- name: DeleteGithubApp :exec
 DELETE FROM github_app;
@@ -67,9 +77,11 @@ SELECT * FROM installations ORDER BY id;
 
 -- repositories
 
+-- fork_policy is set on first insert only (its default depends on the
+-- visibility, PRD 7); after that it is the admin's setting.
 -- name: UpsertRepo :execresult
-INSERT INTO repos (id, installation_id, full_name, owner, name, visibility, default_branch)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO repos (id, installation_id, full_name, owner, name, visibility, default_branch, fork_policy)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     installation_id = excluded.installation_id, full_name = excluded.full_name,
     owner = excluded.owner, name = excluded.name, visibility = excluded.visibility,
@@ -233,6 +245,12 @@ DELETE FROM caches WHERE repo_id = ? AND backend_id = ?;
 
 -- name: InsertDelivery :execrows
 INSERT OR IGNORE INTO deliveries (id) VALUES (?);
+
+-- name: DeliverySeen :one
+SELECT COUNT(*) FROM deliveries WHERE id = ?;
+
+-- name: DeleteDelivery :exec
+DELETE FROM deliveries WHERE id = ?;
 
 -- name: PurgeOldDeliveries :exec
 DELETE FROM deliveries WHERE received_at < ?;

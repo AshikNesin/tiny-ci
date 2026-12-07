@@ -37,6 +37,28 @@ func randomToken(prefix string) (string, error) {
 	return fmt.Sprintf("%s_%x", prefix, b), nil
 }
 
+// checkPassword checks a password against the admin password under the
+// guessing throttle. throttled > 0 means the client must wait that long and
+// the password was not checked (answer with writeThrottled).
+func (s *Server) checkPassword(r *http.Request, password string) (ok bool, throttled time.Duration) {
+	key := clientKey(r)
+	if allowed, wait := s.loginLimiter.allow(key); !allowed {
+		return false, wait
+	}
+	if s.validPassword(password) {
+		return true, 0
+	}
+	s.loginLimiter.fail(key)
+	return false, 0
+}
+
+func writeThrottled(w http.ResponseWriter, wait time.Duration) {
+	secs := int(wait.Seconds()) + 1
+	w.Header().Set("Retry-After", fmt.Sprint(secs))
+	writeEnvelopeErr(w, http.StatusTooManyRequests, "RATE_LIMITED",
+		fmt.Sprintf("Too many wrong passwords. Try again in %ds.", secs))
+}
+
 // validPassword checks the single admin password stored in config.
 func (s *Server) validPassword(password string) bool {
 	hash, err := dbgen.New(s.DB).GetConfig(context.Background(), "admin_password_hash")
@@ -93,7 +115,11 @@ func (s *Server) clearSession(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
 		_ = dbgen.New(s.DB).DeleteSession(r.Context(), hashToken(c.Value))
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: strings.HasPrefix(s.baseURL, "https://"),
+	})
 }
 
 // audit records a settings change (SEC-4).

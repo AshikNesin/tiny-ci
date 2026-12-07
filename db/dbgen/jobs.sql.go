@@ -779,6 +779,20 @@ func (q *Queries) SetInstanceExit(ctx context.Context, arg SetInstanceExitParams
 	return err
 }
 
+const setInstanceExternalID = `-- name: SetInstanceExternalID :exec
+UPDATE instances SET external_id = ? WHERE id = ?
+`
+
+type SetInstanceExternalIDParams struct {
+	ExternalID string `json:"external_id"`
+	ID         int64  `json:"id"`
+}
+
+func (q *Queries) SetInstanceExternalID(ctx context.Context, arg SetInstanceExternalIDParams) error {
+	_, err := q.db.ExecContext(ctx, setInstanceExternalID, arg.ExternalID, arg.ID)
+	return err
+}
+
 const setInstanceRunner = `-- name: SetInstanceRunner :exec
 UPDATE instances SET runner_name = ? WHERE id = ?
 `
@@ -793,8 +807,8 @@ func (q *Queries) SetInstanceRunner(ctx context.Context, arg SetInstanceRunnerPa
 	return err
 }
 
-const setInstanceRunning = `-- name: SetInstanceRunning :exec
-UPDATE instances SET state = 'running', external_id = ? WHERE id = ?
+const setInstanceRunning = `-- name: SetInstanceRunning :execrows
+UPDATE instances SET state = 'running', external_id = ? WHERE id = ? AND state = 'provisioning'
 `
 
 type SetInstanceRunningParams struct {
@@ -802,9 +816,12 @@ type SetInstanceRunningParams struct {
 	ID         int64  `json:"id"`
 }
 
-func (q *Queries) SetInstanceRunning(ctx context.Context, arg SetInstanceRunningParams) error {
-	_, err := q.db.ExecContext(ctx, setInstanceRunning, arg.ExternalID, arg.ID)
-	return err
+func (q *Queries) SetInstanceRunning(ctx context.Context, arg SetInstanceRunningParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setInstanceRunning, arg.ExternalID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const setJobAttempts = `-- name: SetJobAttempts :exec
@@ -850,22 +867,21 @@ func (q *Queries) SetJobCacheResult(ctx context.Context, arg SetJobCacheResultPa
 }
 
 const setJobCleaned = `-- name: SetJobCleaned :exec
-UPDATE jobs SET state = 'cleaned', cleaned_at = ?, note = ? WHERE id = ?
+UPDATE jobs SET cleaned_at = ? WHERE id = ?
 `
 
 type SetJobCleanedParams struct {
 	CleanedAt *time.Time `json:"cleaned_at"`
-	Note      string     `json:"note"`
 	ID        int64      `json:"id"`
 }
 
 func (q *Queries) SetJobCleaned(ctx context.Context, arg SetJobCleanedParams) error {
-	_, err := q.db.ExecContext(ctx, setJobCleaned, arg.CleanedAt, arg.Note, arg.ID)
+	_, err := q.db.ExecContext(ctx, setJobCleaned, arg.CleanedAt, arg.ID)
 	return err
 }
 
 const setJobConclusion = `-- name: SetJobConclusion :exec
-UPDATE jobs SET conclusion = ?, finished_at = ?, state = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+UPDATE jobs SET conclusion = ?, finished_at = ? WHERE id = ?
 `
 
 type SetJobConclusionParams struct {
@@ -880,8 +896,7 @@ func (q *Queries) SetJobConclusion(ctx context.Context, arg SetJobConclusionPara
 }
 
 const setJobProvisioned = `-- name: SetJobProvisioned :exec
-UPDATE jobs SET instance_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ?,
-    state = 'runner_online', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+UPDATE jobs SET instance_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ? WHERE id = ?
 `
 
 type SetJobProvisionedParams struct {
@@ -904,8 +919,7 @@ func (q *Queries) SetJobProvisioned(ctx context.Context, arg SetJobProvisionedPa
 }
 
 const setJobRoute = `-- name: SetJobRoute :exec
-UPDATE jobs SET backend_id = ?, route_id = ?, waiting_since = NULL,
-    state = 'provisioning', note = '', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+UPDATE jobs SET backend_id = ?, route_id = ?, waiting_since = NULL WHERE id = ?
 `
 
 type SetJobRouteParams struct {
@@ -941,7 +955,7 @@ func (q *Queries) SetJobRunContext(ctx context.Context, arg SetJobRunContextPara
 }
 
 const setJobRunner = `-- name: SetJobRunner :exec
-UPDATE jobs SET runner_name = ?, started_at = ?, state = 'running', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+UPDATE jobs SET runner_name = ?, started_at = ? WHERE id = ?
 `
 
 type SetJobRunnerParams struct {
@@ -955,35 +969,46 @@ func (q *Queries) SetJobRunner(ctx context.Context, arg SetJobRunnerParams) erro
 	return err
 }
 
-const setJobState = `-- name: SetJobState :exec
-UPDATE jobs SET state = ?, note = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+const setJobWaitingSince = `-- name: SetJobWaitingSince :exec
+UPDATE jobs SET waiting_since = COALESCE(waiting_since, ?) WHERE id = ?
 `
 
-type SetJobStateParams struct {
-	State string `json:"state"`
-	Note  string `json:"note"`
-	ID    int64  `json:"id"`
-}
-
-func (q *Queries) SetJobState(ctx context.Context, arg SetJobStateParams) error {
-	_, err := q.db.ExecContext(ctx, setJobState, arg.State, arg.Note, arg.ID)
-	return err
-}
-
-const setJobWaiting = `-- name: SetJobWaiting :exec
-UPDATE jobs SET state = 'waiting', note = ?, waiting_since = COALESCE(waiting_since, ?),
-    updated_at = CURRENT_TIMESTAMP WHERE id = ?
-`
-
-type SetJobWaitingParams struct {
-	Note         string     `json:"note"`
+type SetJobWaitingSinceParams struct {
 	WaitingSince *time.Time `json:"waiting_since"`
 	ID           int64      `json:"id"`
 }
 
-func (q *Queries) SetJobWaiting(ctx context.Context, arg SetJobWaitingParams) error {
-	_, err := q.db.ExecContext(ctx, setJobWaiting, arg.Note, arg.WaitingSince, arg.ID)
+func (q *Queries) SetJobWaitingSince(ctx context.Context, arg SetJobWaitingSinceParams) error {
+	_, err := q.db.ExecContext(ctx, setJobWaitingSince, arg.WaitingSince, arg.ID)
 	return err
+}
+
+const transitionJob = `-- name: TransitionJob :execrows
+UPDATE jobs SET state = ?1, note = ?2, updated_at = CURRENT_TIMESTAMP
+WHERE id = ?3 AND state = ?4
+`
+
+type TransitionJobParams struct {
+	ToState   string `json:"to_state"`
+	Note      string `json:"note"`
+	ID        int64  `json:"id"`
+	FromState string `json:"from_state"`
+}
+
+// The job ledger (srv/ledger.go) is the only writer of jobs.state. A
+// transition is a compare-and-set on the state the caller saw: a job that
+// moved on meanwhile (completed, requeued) is never pulled back.
+func (q *Queries) TransitionJob(ctx context.Context, arg TransitionJobParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, transitionJob,
+		arg.ToState,
+		arg.Note,
+		arg.ID,
+		arg.FromState,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const upsertProfile = `-- name: UpsertProfile :execresult
