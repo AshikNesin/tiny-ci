@@ -1,5 +1,6 @@
-// Wire types for /api/v1. Keep in sync with srv/api_v1.go and
-// srv/api_v1_handlers.go — the envelope is the groot shell's
+// Wire types for /api/v1: the payloads srv/wire.go sends. Each interface
+// here has a Go twin there, and srv/wire_test.go fails when their field
+// names drift apart — change both together. The envelope is the groot shell's
 // ({success, data} / {success: false, error}), so the vendored shell's
 // API client works unchanged.
 
@@ -100,6 +101,15 @@ export interface Route {
   overflowWaitSeconds: number;
 }
 
+/** The rule editor's backend picker (GET /router carries it). */
+export interface RouterBackend {
+  id: number;
+  name: string;
+  kind: "exedev" | "agent";
+  arch: "arm64" | "amd64" | "either";
+  slots: number;
+}
+
 // ---- backends ----
 
 export interface AgentInfo {
@@ -184,6 +194,10 @@ export interface GithubStatus {
   slug: string;
   /** GitHub URL to install (or reconnect) the app; '' while unconnected. */
   installUrl: string;
+  /** false when the server's public base URL cannot work for a GitHub App. */
+  baseUrlOk: boolean;
+  /** Why, when baseUrlOk is false. */
+  baseUrlProblem?: string;
 }
 
 // ---- request bodies (mutations) ----

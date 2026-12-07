@@ -23,7 +23,8 @@ import {
 } from "@groot/ui/select";
 import { Text, monoClass } from "@groot/ui/typography";
 import { useAction } from "@groot/shell/lib/feedback";
-import { keys, tinyCi, type RouterBackend } from "@/lib/tinyCi";
+import { keys, tinyCi } from "@/lib/tinyCi";
+import type { RouterBackend } from "@/lib/types";
 import type { Route, RouteInput } from "@/lib/types";
 
 const schema = z.object({

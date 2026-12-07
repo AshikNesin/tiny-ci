@@ -10,7 +10,8 @@ srv/               the control plane
   auth.go          sessions, admin password (throttled), audit
   ratelimit.go     per-client token bucket for password guesses
   api_v1.go        UI API: envelope, session guard, route registration
-  api_v1_handlers.go UI API handlers (wire types: web/src/lib/types.ts)
+  api_v1_handlers.go UI API handlers
+  wire.go          the payload types (twins of web/src/lib/types.ts, test-enforced)
   github_app.go    manifest flow, install flow, disconnect
   github_client.go app JWTs, installation tokens, JIT runners, run details
   github_webhook.go verify, dedupe, dispatch (workflow_job et al.)
@@ -19,7 +20,8 @@ srv/               the control plane
   backends.go      backend registry: rows → live Backend clients, rebuilt on change
   repos.go         repo normalisation + upsert (visibility, fork-policy defaults)
   trust.go         pure trust rules: cache writes (forks never write), job ceilings
-  scheduler.go     job state machine, reaper, reconcile, backend health
+  ledger.go        the only writer of jobs.state: allowed edges + compare-and-set
+  scheduler.go     job lifecycle, reaper, reconcile, backend health
   agent_hub.go     WebSocket endpoint for Mac agents
   agent_join.go    POST /api/agent/join (one-time code → token)
   secrets.go       aes:/plain: sealed secrets (TINY_CI_SECRET_KEY)
@@ -66,7 +68,7 @@ the password-only single-admin override. `make dev` runs the Go API on
 :9700 and Vite on :5173 (proxying /api, /webhook and /health).
 
 The wire contract is `web/src/lib/types.ts`; change it together with
-`srv/api_v1_handlers.go`. The envelope is the groot shell's:
+`srv/wire.go` (`TestWireContract` compares their field names). The envelope is the groot shell's:
 `{success, data}` / `{success: false, error: {code, message}}`, with
 `SESSION_INVALID` on 401 signing the UI out.
 
@@ -92,6 +94,10 @@ database cannot overwrite it.
 - `/api/v1` refuses cross-site requests (Origin/Sec-Fetch-Site), and every
   response carries nosniff, frame-deny, a restrictive CSP and, behind
   https, HSTS.
+- First-run setup and GitHub App registration are claimed atomically: a
+  racing second request is refused, never silently overwrites the first.
+- A fork PR under the sandbox policy runs on exe.dev only, read-only cache,
+  with a 15-minute ceiling.
 - Changing the password keeps the current browser signed in and revokes
   every other session.
 - The JIT runner config reaches a Mac VM through a 0600 env file, never a

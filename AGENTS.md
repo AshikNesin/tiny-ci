@@ -17,8 +17,9 @@ PRD.md; the conventions come from release-hub (same author).
   typography classes instead of ad-hoc text sizes, `PageLayout` for every
   routed page, `useAction` for mutations (confirm + toast + invalidate).
 - The UI talks only to `/api/v1` (srv/api_v1.go), which uses the groot
-  shell envelope. Change `srv/api_v1_handlers.go` and `web/src/lib/types.ts`
-  together: types.ts is the wire contract.
+  shell envelope. Change `srv/wire.go` and `web/src/lib/types.ts` together:
+  types.ts is the wire contract, and `srv/wire_test.go` fails when the two
+  disagree on a field name.
 - db/ holds migrations + sqlc queries; regenerate with
   `go tool github.com/sqlc-dev/sqlc/cmd/sqlc generate` from db/ (or
   `go generate ./db`) after touching either. Never hand-edit db/dbgen.
