@@ -87,8 +87,8 @@ func (s *Server) startDemo() error {
 		return err
 	}
 	for _, r := range demoRepos {
-		if _, err := q.UpsertRepo(context.Background(), dbgen.UpsertRepoParams{
-			ID: r.ID, InstallationID: 900001, FullName: r.Owner + "/" + r.Name,
+		if err := upsertRepo(context.Background(), q, 900001, githubRepo{
+			ID: r.ID, FullName: r.Owner + "/" + r.Name,
 			Owner: r.Owner, Name: r.Name, Visibility: r.Visibility, DefaultBranch: r.DefaultBranch,
 		}); err != nil {
 			return err

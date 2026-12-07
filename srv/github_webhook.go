@@ -37,14 +37,7 @@ type workflowJobEvent struct {
 		RunnerName string   `json:"runner_name"`
 		RunnerID   int64    `json:"runner_id"`
 	} `json:"workflow_job"`
-	Repository struct {
-		ID            int64  `json:"id"`
-		FullName      string `json:"full_name"`
-		Name          string `json:"name"`
-		Owner         owner  `json:"owner"`
-		Visibility    string `json:"visibility"`
-		DefaultBranch string `json:"default_branch"`
-	} `json:"repository"`
+	Repository   repoPayload     `json:"repository"`
 	Organization json.RawMessage `json:"organization"`
 	Installation *installation   `json:"installation"`
 }
@@ -224,23 +217,30 @@ func (s *Server) handleInstallationEvent(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	for _, rp := range repos {
-		_, _ = q.UpsertRepo(ctx, dbgen.UpsertRepoParams{
-			ID: rp.ID, InstallationID: ev.Installation.ID, FullName: rp.FullName,
-			Owner: rp.Owner.Login, Name: rp.Name, Visibility: rp.Visibility,
-			DefaultBranch: rp.DefaultBranch,
-		})
+		if err := upsertRepo(ctx, q, ev.Installation.ID, rp.githubRepo()); err != nil {
+			slog.Error("webhook: upsert repo", "repo", rp.FullName, "error", err)
+		}
 	}
 	s.scheduler.syncGithub()
 	w.WriteHeader(http.StatusOK)
 }
 
 type repoPayload struct {
-	ID            int64  `json:"id"`
-	FullName      string `json:"full_name"`
-	Name          string `json:"name"`
-	Owner         owner  `json:"owner"`
-	Visibility    string `json:"visibility"`
+	ID         int64  `json:"id"`
+	FullName   string `json:"full_name"`
+	Name       string `json:"name"`
+	Owner      owner  `json:"owner"`
+	Visibility string `json:"visibility"`
+	// Private is all some payloads carry (installation_repositories).
+	Private       *bool  `json:"private"`
 	DefaultBranch string `json:"default_branch"`
+}
+
+func (rp repoPayload) githubRepo() githubRepo {
+	return githubRepo{
+		ID: rp.ID, FullName: rp.FullName, Name: rp.Name, Owner: rp.Owner.Login,
+		Visibility: rp.Visibility, Private: rp.Private, DefaultBranch: rp.DefaultBranch,
+	}
 }
 
 // handleRepositoryEvent: visibility changes re-route immediately (PRD §7).

@@ -376,11 +376,12 @@ type githubRepo struct {
 	Name          string
 	Owner         string
 	Visibility    string
+	Private       *bool // used when Visibility is absent
 	DefaultBranch string
 }
 
-// listInstallationRepos returns the repositories an installation covers,
-// normalized (owner filled from full_name; visibility lowercased).
+// listInstallationRepos returns the repositories an installation covers
+// (upsertRepo normalizes them).
 func (s *Server) listInstallationRepos(ctx context.Context, installationID int64) ([]githubRepo, error) {
 	auth, err := s.githubAppAuth(ctx)
 	if err != nil {
@@ -400,6 +401,7 @@ func (s *Server) listInstallationRepos(ctx context.Context, installationID int64
 				Name          string                 `json:"name"`
 				Owner         struct{ Login string } `json:"owner"`
 				Visibility    string                 `json:"visibility"`
+				Private       *bool                  `json:"private"`
 				DefaultBranch string                 `json:"default_branch"`
 			} `json:"repositories"`
 		}
@@ -407,13 +409,9 @@ func (s *Server) listInstallationRepos(ctx context.Context, installationID int64
 			return nil, err
 		}
 		for _, r := range out.Repositories {
-			owner := r.Owner.Login
-			if owner == "" && strings.Contains(r.FullName, "/") {
-				owner = strings.SplitN(r.FullName, "/", 2)[0]
-			}
 			repos = append(repos, githubRepo{
-				ID: r.ID, FullName: r.FullName, Name: r.Name, Owner: owner,
-				Visibility: strings.ToLower(r.Visibility), DefaultBranch: r.DefaultBranch,
+				ID: r.ID, FullName: r.FullName, Name: r.Name, Owner: r.Owner.Login,
+				Visibility: r.Visibility, Private: r.Private, DefaultBranch: r.DefaultBranch,
 			})
 		}
 		if page*100 >= out.TotalCount || len(out.Repositories) == 0 {

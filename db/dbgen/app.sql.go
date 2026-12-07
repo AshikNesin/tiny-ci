@@ -399,7 +399,7 @@ func (q *Queries) GetAgentByToken(ctx context.Context, tokenHash string) (Agent,
 }
 
 const getBackend = `-- name: GetBackend :one
-SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at FROM backends WHERE id = ?
+SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at, updated_at FROM backends WHERE id = ?
 `
 
 func (q *Queries) GetBackend(ctx context.Context, id int64) (Backend, error) {
@@ -420,12 +420,13 @@ func (q *Queries) GetBackend(ctx context.Context, id int64) (Backend, error) {
 		&i.HealthNote,
 		&i.ConsecutiveFailures,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getBackendByName = `-- name: GetBackendByName :one
-SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at FROM backends WHERE name = ?
+SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at, updated_at FROM backends WHERE name = ?
 `
 
 func (q *Queries) GetBackendByName(ctx context.Context, name string) (Backend, error) {
@@ -446,6 +447,7 @@ func (q *Queries) GetBackendByName(ctx context.Context, name string) (Backend, e
 		&i.HealthNote,
 		&i.ConsecutiveFailures,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -689,7 +691,7 @@ func (q *Queries) ListAudit(ctx context.Context) ([]AuditLog, error) {
 }
 
 const listBackends = `-- name: ListBackends :many
-SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at FROM backends ORDER BY id
+SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at, updated_at FROM backends ORDER BY id
 `
 
 func (q *Queries) ListBackends(ctx context.Context) ([]Backend, error) {
@@ -716,6 +718,7 @@ func (q *Queries) ListBackends(ctx context.Context) ([]Backend, error) {
 			&i.HealthNote,
 			&i.ConsecutiveFailures,
 			&i.CreatedAt,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1268,8 +1271,8 @@ func (q *Queries) UpsertInstallation(ctx context.Context, arg UpsertInstallation
 
 const upsertRepo = `-- name: UpsertRepo :execresult
 
-INSERT INTO repos (id, installation_id, full_name, owner, name, visibility, default_branch)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO repos (id, installation_id, full_name, owner, name, visibility, default_branch, fork_policy)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     installation_id = excluded.installation_id, full_name = excluded.full_name,
     owner = excluded.owner, name = excluded.name, visibility = excluded.visibility,
@@ -1284,9 +1287,12 @@ type UpsertRepoParams struct {
 	Name           string `json:"name"`
 	Visibility     string `json:"visibility"`
 	DefaultBranch  string `json:"default_branch"`
+	ForkPolicy     string `json:"fork_policy"`
 }
 
 // repositories
+// fork_policy is set on first insert only (its default depends on the
+// visibility, PRD 7); after that it is the admin's setting.
 func (q *Queries) UpsertRepo(ctx context.Context, arg UpsertRepoParams) (sql.Result, error) {
 	return q.db.ExecContext(ctx, upsertRepo,
 		arg.ID,
@@ -1296,5 +1302,6 @@ func (q *Queries) UpsertRepo(ctx context.Context, arg UpsertRepoParams) (sql.Res
 		arg.Name,
 		arg.Visibility,
 		arg.DefaultBranch,
+		arg.ForkPolicy,
 	)
 }

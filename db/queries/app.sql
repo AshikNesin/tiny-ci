@@ -67,9 +67,11 @@ SELECT * FROM installations ORDER BY id;
 
 -- repositories
 
+-- fork_policy is set on first insert only (its default depends on the
+-- visibility, PRD 7); after that it is the admin's setting.
 -- name: UpsertRepo :execresult
-INSERT INTO repos (id, installation_id, full_name, owner, name, visibility, default_branch)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO repos (id, installation_id, full_name, owner, name, visibility, default_branch, fork_policy)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     installation_id = excluded.installation_id, full_name = excluded.full_name,
     owner = excluded.owner, name = excluded.name, visibility = excluded.visibility,

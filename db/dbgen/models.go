@@ -44,6 +44,7 @@ type Backend struct {
 	HealthNote          string    `json:"health_note"`
 	ConsecutiveFailures int64     `json:"consecutive_failures"`
 	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 type Cach struct {

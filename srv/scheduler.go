@@ -185,19 +185,7 @@ func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) {
 		slog.Error("scheduler: upsert installation", "error", err)
 		return
 	}
-	visibility := strings.ToLower(repo.Visibility)
-	if visibility == "" {
-		visibility = "private"
-	}
-	owner := repo.Owner.Login
-	if owner == "" && strings.Contains(repo.FullName, "/") {
-		owner = strings.SplitN(repo.FullName, "/", 2)[0]
-	}
-	if _, err := q.UpsertRepo(ctx, dbgen.UpsertRepoParams{
-		ID: repo.ID, InstallationID: ev.Installation.ID, FullName: repo.FullName,
-		Owner: owner, Name: repo.Name, Visibility: visibility,
-		DefaultBranch: repo.DefaultBranch,
-	}); err != nil {
+	if err := upsertRepo(ctx, q, ev.Installation.ID, repo.githubRepo()); err != nil {
 		slog.Error("scheduler: upsert repo", "error", err)
 		return
 	}
@@ -317,42 +305,14 @@ func (sc *scheduler) jobInProgress(githubJobID int64, runnerName string, runnerI
 	sc.wakeNow()
 }
 
-// cacheModeFor is the trust rule (PRD §8): a job may write the repo cache
-// only when it runs on an allowed branch and is not from a fork. Decided
-// from webhook/GitHub data only — never anything the job reports.
+// cacheModeFor applies the cache trust rule (cacheMode, PRD §8) to a job,
+// with the repo's cache-write branches.
 func (sc *scheduler) cacheModeFor(job dbgen.Job) string {
-	if job.ForkFullName != "" {
-		return "read-only" // fork PR: read a snapshot, never write
-	}
-	branches := sc.cacheWriteBranches(job.RepoID)
-	if len(branches) == 0 {
+	repo, err := dbgen.New(sc.s.DB).GetRepo(context.Background(), job.RepoID)
+	if err != nil {
 		return "read-only"
 	}
-	for _, b := range branches {
-		if job.HeadBranch == b {
-			return "read-write"
-		}
-	}
-	return "read-only"
-}
-
-// cacheWriteBranches: the repo's cache-write branches (default branch only
-// when unset).
-func (sc *scheduler) cacheWriteBranches(repoID int64) []string {
-	repo, err := dbgen.New(sc.s.DB).GetRepo(context.Background(), repoID)
-	if err != nil {
-		return nil
-	}
-	raw := strings.TrimSpace(repo.CacheWriteBranches)
-	if raw == "" {
-		if repo.DefaultBranch == "" {
-			return nil
-		}
-		return []string{repo.DefaultBranch}
-	}
-	var out []string
-	_ = json.Unmarshal([]byte(raw), &out)
-	return out
+	return cacheMode(job.ForkFullName != "", job.HeadBranch, cacheWriteBranches(repo))
 }
 
 // touchCacheUse records a cache hit/miss on the backend the job ran on.
@@ -627,6 +587,7 @@ func (sc *scheduler) placeOne(
 			RepoFullName: job.FullName, Visibility: repo.Visibility,
 			Profile: job.Profile, ProfileArch: profile.Arch,
 			RepoAllowedOnHost: repo.AllowHost != 0,
+			SandboxedFork:     job.ForkFullName != "" && repo.ForkPolicy == "sandbox",
 		},
 		Rules:        routes,
 		Backends:     snapshots,
@@ -1106,14 +1067,9 @@ func (sc *scheduler) syncGithub() {
 			continue
 		}
 		for _, r := range repos {
-			vis := r.Visibility
-			if vis == "" {
-				vis = "private"
+			if err := upsertRepo(ctx, q, inst.ID, r); err != nil {
+				slog.Error("scheduler: upsert repo", "repo", r.FullName, "error", err)
 			}
-			_, _ = q.UpsertRepo(ctx, dbgen.UpsertRepoParams{
-				ID: r.ID, InstallationID: inst.ID, FullName: r.FullName, Owner: r.Owner,
-				Name: r.Name, Visibility: vis, DefaultBranch: r.DefaultBranch,
-			})
 		}
 	}
 

@@ -62,6 +62,19 @@ type jobForRoute struct {
 	ProfileArch  string // "arm64" | "amd64" | "either"
 	// RepoAllowedOnHost: the repo's explicit per-repo switch (SEC-1).
 	RepoAllowedOnHost bool
+	// SandboxedFork: a fork PR in a repo whose fork policy is "sandbox"
+	// (PRD §7): it runs on exe.dev only, whatever the repo's host switch.
+	SandboxedFork bool
+}
+
+// hostAllowed: may this job run on an agent (host) backend? Private repos
+// may; public repos only with the per-repo switch (SEC-1); a sandboxed
+// fork PR never may (PRD §7).
+func (j jobForRoute) hostAllowed() bool {
+	if j.SandboxedFork {
+		return false
+	}
+	return j.Visibility != "public" || j.RepoAllowedOnHost
 }
 
 // routeDecision tells the scheduler what to do with a job.
@@ -133,7 +146,7 @@ func route(in routeInput) routeDecision {
 	}
 
 	if firstBusy != nil && rule.OverflowWaitSeconds > 0 && in.Now.Before(overflowAt) {
-		remaining := time.Until(overflowAt).Round(time.Second)
+		remaining := overflowAt.Sub(in.Now).Round(time.Second)
 		return routeDecision{
 			Wait:   true,
 			Reason: fmt.Sprintf("%s full, overflow to the next backend in %s", firstBusyName, remaining),
@@ -188,14 +201,13 @@ func repoMatches(match, fullName string) bool {
 }
 
 // eligible: enabled, healthy, architecture-compatible, and allowed for
-// this job's trust level (public repos never reach agent backends without
-// the per-repo switch — SEC-1).
+// this job's trust level (see jobForRoute.hostAllowed).
 func eligible(job jobForRoute, b backendSnapshot) bool {
 	return b.Enabled &&
 		!b.Unhealthy &&
 		b.SpendOK &&
 		archOK(job.ProfileArch, b.Arch) &&
-		(job.Visibility != "public" || b.PublicOK || job.RepoAllowedOnHost)
+		(b.PublicOK || job.hostAllowed())
 }
 
 // archOK: a profile of "either" runs anywhere; a backend of "either"
@@ -214,10 +226,14 @@ func blockedRuleReason(rule *routeRule, job jobForRoute, backends map[int64]back
 			continue
 		}
 		switch {
-		case job.Visibility == "public" && !b.PublicOK && !job.RepoAllowedOnHost:
+		case !b.PublicOK && !job.hostAllowed():
 			// The specific policy reason comes first: it holds whether
-			// the backend is up or not (SEC-1).
-			reasons = append(reasons, b.Name+" does not take public-repo jobs (per-repo switch off)")
+			// the backend is up or not (SEC-1, PRD §7).
+			if job.SandboxedFork {
+				reasons = append(reasons, b.Name+" does not take fork PRs (fork policy: sandbox, exe.dev only)")
+			} else {
+				reasons = append(reasons, b.Name+" does not take public-repo jobs (per-repo switch off)")
+			}
 		case !b.Enabled:
 			reasons = append(reasons, b.Name+" is disabled")
 		case b.Unhealthy:

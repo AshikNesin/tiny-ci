@@ -196,8 +196,8 @@ func (e *testEnv) seedRepo(fullName, visibility, forkPolicy, defaultBranch strin
 		e.t.Fatal(err)
 	}
 	repoID := int64(700 + len(fullName))
-	if _, err := q.UpsertRepo(context.Background(), dbgen.UpsertRepoParams{
-		ID: repoID, InstallationID: 123, FullName: fullName, Owner: parts[0], Name: parts[1],
+	if err := upsertRepo(context.Background(), q, 123, githubRepo{
+		ID: repoID, FullName: fullName, Owner: parts[0], Name: parts[1],
 		Visibility: visibility, DefaultBranch: defaultBranch,
 	}); err != nil {
 		e.t.Fatal(err)
