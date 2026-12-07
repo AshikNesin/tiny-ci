@@ -164,7 +164,7 @@ export function RouteDialog({
             <RouteIcon className="size-4" /> {editing ? "Edit rule" : "Add rule"}
           </DialogTitle>
           <DialogDescription>
-            The first matching rule wins. Within a rule, backends are tried in order until one has
+            The first matching rule wins. Within a rule, hosts are tried in order until one has
             a free slot.
           </DialogDescription>
         </DialogHeader>
@@ -199,19 +199,19 @@ export function RouteDialog({
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <Label>Backends, in order</Label>
+              <Label>Hosts, in order</Label>
               <Button type="button" variant="outline" size="sm" onClick={addRow} disabled={!backends.length}>
                 <Plus />
-                Add backend
+                Add host
               </Button>
             </div>
             {!backends.length ? (
               <Text tone="muted" className="block">
-                Add a backend first: a rule needs somewhere to send jobs.
+                Add a host first: a rule needs somewhere to send jobs.
               </Text>
             ) : !rows.length ? (
               <Text tone="muted" className="block">
-                Add at least one backend to this rule.
+                Add at least one host to this rule.
               </Text>
             ) : (
               <div className="space-y-2">
@@ -232,8 +232,8 @@ export function RouteDialog({
                         )
                       }
                     >
-                      <SelectTrigger className="flex-1" aria-label={`Backend ${i + 1}`}>
-                        <SelectValue placeholder="Choose a backend" />
+                      <SelectTrigger className="flex-1" aria-label={`Host ${i + 1}`}>
+                        <SelectValue placeholder="Choose a host" />
                       </SelectTrigger>
                       <SelectContent>
                         {backends.map((b) => (
@@ -275,7 +275,7 @@ export function RouteDialog({
                   </div>
                 ))}
                 <Text variant="meta" className="block">
-                  Slots override the backend's own limit for this rule; 0 keeps the backend
+                  Slots override the host's own limit for this rule; 0 keeps the host
                   default.
                 </Text>
               </div>
@@ -285,7 +285,7 @@ export function RouteDialog({
           <FormField
             name="overflowWaitSeconds"
             label="Overflow wait (seconds)"
-            description="How long the job waits for the first backend before trying the next."
+            description="How long the job waits for the first host before trying the next."
             hint="0 overflows immediately."
           >
             <Input type="number" min={0} />

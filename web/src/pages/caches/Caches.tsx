@@ -67,7 +67,7 @@ export function Caches() {
             <TableHeader>
               <TableRow>
                 <TableHead>Repository</TableHead>
-                <TableHead>Backend</TableHead>
+                <TableHead>Host</TableHead>
                 <TableHead className="text-right">Size</TableHead>
                 <TableHead className="w-44">Hit rate</TableHead>
                 <TableHead>Last write</TableHead>

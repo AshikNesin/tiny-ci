@@ -61,9 +61,9 @@ const PAGES: Array<NavDestination & { element: ReactNode; path?: string }> = [
     element: <RouterPage />,
   },
   {
-    label: "Backends",
+    label: "Hosts",
     icon: Server,
-    to: "/backends",
+    to: "/hosts",
     primary: true,
     element: <BackendsPage />,
   },
@@ -161,6 +161,8 @@ export default function App() {
                 }
               >
                 <Route index element={<Navigate to="/jobs" replace />} />
+                {/* The page was called Backends; old links still land. */}
+                <Route path="/backends" element={<Navigate to="/hosts" replace />} />
                 {PAGES.map((page) => (
                   <Route key={page.to} path={page.path ?? page.to} element={page.element} />
                 ))}

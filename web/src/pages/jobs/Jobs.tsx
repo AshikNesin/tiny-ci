@@ -158,7 +158,7 @@ export function Jobs() {
                 <TableHead>Job</TableHead>
                 <TableHead>Profile</TableHead>
                 <TableHead>State</TableHead>
-                <TableHead>Backend</TableHead>
+                <TableHead>Host</TableHead>
                 <TableHead className="text-right">Wait</TableHead>
                 <TableHead className="text-right">Run</TableHead>
                 <TableHead>Cache</TableHead>

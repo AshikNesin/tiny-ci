@@ -259,7 +259,7 @@ func (in routeBody) validate() error {
 		return errors.New("repository match must be owner/name, owner/* or empty")
 	}
 	if len(in.Backends) == 0 {
-		return errors.New("a rule needs at least one backend")
+		return errors.New("a rule needs at least one host")
 	}
 	if in.OverflowWaitSeconds < 0 || in.OverflowWaitSeconds > 3600 {
 		return errors.New("overflow wait must be 0–3600 seconds")
@@ -498,7 +498,7 @@ func (s *Server) handleV1CreateBackend(w http.ResponseWriter, r *http.Request) {
 	var sealed *string
 	if in.Kind == "exedev" {
 		if in.Token == "" {
-			writeErr(w, http.StatusBadRequest, "an exe.dev API token is required (ssh exe.dev ssh-key generate-api-key --cmds=new,ls,ssh,rm --tag=tiny-ci)")
+			writeErr(w, http.StatusBadRequest, "an exe.dev API token is required (ssh exe.dev ssh-key generate-api-key --cmds=new,cp,ls,ssh,rm --tag=tiny-ci)")
 			return
 		}
 		enc, err := encryptSecret([]byte(in.Token))
@@ -514,7 +514,7 @@ func (s *Server) handleV1CreateBackend(w http.ResponseWriter, r *http.Request) {
 		SpendCapCents: spendCap, SealedToken: sealed,
 	})
 	if err != nil {
-		writeErr(w, http.StatusConflict, "a backend with that name exists")
+		writeErr(w, http.StatusConflict, "a host with that name exists")
 		return
 	}
 	id, _ := res.LastInsertId()
@@ -550,7 +550,7 @@ func (s *Server) createJoinCode(ctx context.Context, backendID int64) (string, e
 func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad backend id")
+		writeErr(w, http.StatusBadRequest, "bad host id")
 		return
 	}
 	var in backendInput
@@ -561,7 +561,7 @@ func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 	q := dbgen.New(s.DB)
 	b, err := q.GetBackend(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "no such backend")
+		writeErr(w, http.StatusNotFound, "no such host")
 		return
 	}
 	if name := strings.TrimSpace(in.Name); name != "" {
@@ -650,19 +650,19 @@ func (s *Server) dropBackendFromRoutes(ctx context.Context, q *dbgen.Queries, ba
 func (s *Server) handleV1DeleteBackend(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad backend id")
+		writeErr(w, http.StatusBadRequest, "bad host id")
 		return
 	}
 	q := dbgen.New(s.DB)
 	// Refuse while instances are live on it.
 	instances, _ := q.ListLiveInstancesByBackend(r.Context(), id)
 	if len(instances) > 0 {
-		writeErr(w, http.StatusConflict, fmt.Sprintf("%d VMs are still live on this backend", len(instances)))
+		writeErr(w, http.StatusConflict, fmt.Sprintf("%d VMs are still live on this host", len(instances)))
 		return
 	}
 	b, err := q.GetBackend(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "no such backend")
+		writeErr(w, http.StatusNotFound, "no such host")
 		return
 	}
 	if err := q.DeleteBackend(r.Context(), id); err != nil {
@@ -683,16 +683,16 @@ func (s *Server) handleV1DeleteBackend(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleV1JoinCode(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad backend id")
+		writeErr(w, http.StatusBadRequest, "bad host id")
 		return
 	}
 	b, err := dbgen.New(s.DB).GetBackend(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "no such backend")
+		writeErr(w, http.StatusNotFound, "no such host")
 		return
 	}
 	if b.Kind != "agent" {
-		writeErr(w, http.StatusBadRequest, "join codes exist for Mac backends only")
+		writeErr(w, http.StatusBadRequest, "join codes exist for Mac hosts only")
 		return
 	}
 	code, err := s.createJoinCode(r.Context(), id)

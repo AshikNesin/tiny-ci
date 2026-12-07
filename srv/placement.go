@@ -158,7 +158,7 @@ func (p *placementPass) backendName(id int64) string {
 	if b, ok := p.backends[id]; ok {
 		return b.Name
 	}
-	return fmt.Sprintf("backend %d", id)
+	return fmt.Sprintf("host %d", id)
 }
 
 // loadPlacementPass reads the rules, backends, profiles, repos and current

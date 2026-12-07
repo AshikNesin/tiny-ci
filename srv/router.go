@@ -149,7 +149,7 @@ func route(in routeInput) routeDecision {
 		remaining := overflowAt.Sub(in.Now).Round(time.Second)
 		return routeDecision{
 			Wait:   true,
-			Reason: fmt.Sprintf("%s full, overflow to the next backend in %s", firstBusyName, remaining),
+			Reason: fmt.Sprintf("%s full, overflow to the next host in %s", firstBusyName, remaining),
 		}
 	}
 
@@ -222,7 +222,7 @@ func blockedRuleReason(rule *routeRule, job jobForRoute, backends map[int64]back
 	for _, rb := range rule.Backends {
 		b, ok := backends[rb.BackendID]
 		if !ok {
-			reasons = append(reasons, fmt.Sprintf("backend %d not found", rb.BackendID))
+			reasons = append(reasons, fmt.Sprintf("host %d not found", rb.BackendID))
 			continue
 		}
 		switch {
@@ -247,7 +247,7 @@ func blockedRuleReason(rule *routeRule, job jobForRoute, backends map[int64]back
 		}
 	}
 	if len(reasons) == 0 {
-		return "rule matched but lists no backends"
+		return "rule matched but lists no hosts"
 	}
 	return strings.Join(reasons, "; ")
 }

@@ -228,7 +228,7 @@ func TestRouteMissingBackend(t *testing.T) {
 	if d.Chosen {
 		t.Fatal("must wait, not choose")
 	}
-	if !strings.Contains(d.Reason, "backend 77 not found") {
+	if !strings.Contains(d.Reason, "host 77 not found") {
 		t.Fatalf("reason: %q", d.Reason)
 	}
 }

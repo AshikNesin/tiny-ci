@@ -49,7 +49,7 @@ export function Backends() {
 
   return (
     <PageLayout
-      title="Backends"
+      title="Hosts"
       description="Where job VMs are booted: exe.dev sandboxes and Mac minis running the agent."
       actions={<AddBackendDialog />}
       maxWidth="6xl"
@@ -62,7 +62,7 @@ export function Backends() {
       ) : isError ? (
         <Card className="p-0">
           <ErrorState
-            title="Failed to load backends"
+            title="Failed to load hosts"
             description="The control plane did not answer. Check it is running, then retry."
             action={
               <Button variant="outline" size="sm" onClick={() => void refetch()}>
@@ -76,7 +76,7 @@ export function Backends() {
         <Card className="p-0">
           <EmptyState
             icon={Server}
-            title="No backends yet"
+            title="No hosts yet"
             description="Add an exe.dev account or connect a Mac with tiny-ci agent, then route jobs to it."
             action={<AddBackendDialog />}
           />
@@ -94,22 +94,22 @@ function BackendCard({ backend }: { backend: Backend }) {
 
   const patch = useAction((v: { enabled?: boolean; token?: string }) => tinyCi.updateBackend(backend.id, v), {
     success: (_, v) =>
-      v.token ? "Token saved" : v.enabled ? "Backend enabled" : "Backend disabled",
-    errorTitle: "Could not update the backend",
-    fallback: "Unable to update the backend",
+      v.token ? "Token saved" : v.enabled ? "Host enabled" : "Host disabled",
+    errorTitle: "Could not update the host",
+    fallback: "Unable to update the host",
     invalidate: [keys.backends, keys.router],
   });
   const del = useAction(() => tinyCi.deleteBackend(backend.id), {
     confirm: {
       title: `Delete ${backend.name}?`,
       description:
-        "Jobs waiting for this backend overflow to the next one in their rule. Cached data it stores stays until cleared. This cannot be undone.",
-      confirmLabel: "Delete backend",
+        "Jobs waiting for this host overflow to the next one in their rule. Cached data it stores stays until cleared. This cannot be undone.",
+      confirmLabel: "Delete host",
       destructive: true,
     },
     success: `Deleted ${backend.name}`,
-    errorTitle: "Could not delete the backend",
-    fallback: "Unable to delete the backend",
+    errorTitle: "Could not delete the host",
+    fallback: "Unable to delete the host",
     invalidate: [keys.backends, keys.router],
   });
   const newCode = useAction(() => tinyCi.newJoinCode(backend.id), {
@@ -180,7 +180,7 @@ function BackendCard({ backend }: { backend: Backend }) {
                 />
                 <Text variant="meta" className="block">
                   {Math.floor(spendPct)}% of the monthly cap used
-                  {spendPct >= 100 ? " — the backend is skipped until next month" : ""}
+                  {spendPct >= 100 ? " — the host is skipped until next month" : ""}
                 </Text>
               </div>
             ) : null}
@@ -249,7 +249,7 @@ function BackendCard({ backend }: { backend: Backend }) {
           onClick={() => void del.run()}
         >
           {del.isPending ? <Loader2 className="animate-spin" /> : <Trash2 />}
-          Delete backend
+          Delete host
         </Button>
       </CardFooter>
     </Card>

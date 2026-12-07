@@ -48,7 +48,7 @@ export function Router() {
   return (
     <PageLayout
       title="Router"
-      description="Ordered rules mapping repositories and profiles to backends. The first match wins; within a rule, backends are tried in order until one has a free slot."
+      description="Ordered rules mapping repositories and profiles to hosts. The first match wins; within a rule, hosts are tried in order until one has a free slot."
       actions={<RouteDialog backends={backends} />}
       maxWidth="6xl"
     >
@@ -110,8 +110,8 @@ export function Router() {
                         className="gap-1.5"
                         title={
                           rb.slots
-                            ? `Slot override: ${rb.slots} (backend default ${backend?.slots ?? "?"})`
-                            : `Backend default slots: ${backend?.slots ?? "?"}`
+                            ? `Slot override: ${rb.slots} (host default ${backend?.slots ?? "?"})`
+                            : `Host default slots: ${backend?.slots ?? "?"}`
                         }
                       >
                         {idx > 0 ? <span className="text-muted-foreground">→</span> : null}
@@ -179,8 +179,8 @@ export function Router() {
       </Card>
 
       <Text variant="meta" className="block">
-        A job waits with a reason when no backend in its rule has a free slot, then overflows after
-        the wait. Offline or repeatedly failing backends are skipped.
+        A job waits with a reason when no host in its rule has a free slot, then overflows after
+        the wait. Offline or repeatedly failing hosts are skipped.
       </Text>
     </PageLayout>
   );

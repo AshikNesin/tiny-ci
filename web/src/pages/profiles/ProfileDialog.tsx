@@ -198,7 +198,7 @@ export function ProfileDialog({
           <FormField
             name="image"
             label="Base image"
-            description="What each backend's warm image is built from."
+            description="What each host's warm image is built from."
             hint="A container image reference; empty uses the default runner image."
           >
             <Input

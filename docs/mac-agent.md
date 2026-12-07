@@ -66,7 +66,7 @@ What to know about OrbStack:
    go build -o ~/.local/bin/tiny-ci ./cmd/tiny-ci
    ```
 
-2. In the dashboard, open **Backends → Add backend → Mac**. It shows a join
+2. In the dashboard, open **Hosts → Add host → Mac**. It shows a join
    command with a single-use code that expires after 15 minutes.
 
 3. Run it on the Mac, as the user the agent should run as:
@@ -139,7 +139,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.tinyci.agent.plist
 
 A healthy start logs `agent: VM tool ready` with the tool it picked, then
 `agent: connected to control plane`, and the machine shows as connected
-with "VM tool ok" on the Backends page.
+with "VM tool ok" on the Hosts page.
 
 ## Upgrade
 
@@ -159,7 +159,7 @@ rm -r ~/.config/tiny-ci ~/Library/Logs/tiny-ci
 rm ~/.local/bin/tiny-ci
 ```
 
-Then delete the agent on the Backends page, which revokes its token.
+Then delete the agent on the Hosts page, which revokes its token.
 
 ## Troubleshooting
 

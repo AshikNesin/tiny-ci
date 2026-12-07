@@ -61,9 +61,14 @@ failed webhooks. Every transition is a row in SQLite (`jobs` +
 
 ## The UI
 
+The dashboard calls the places jobs run (a Mac mini, an exe.dev account)
+**hosts**; the code, database and API call them backends (`backend.Backend`,
+the `backends` table, `/api/v1/backends`). "Runner" always means GitHub's
+one-job runner inside a VM.
+
 Same stack as release-hub: React + Vite on the vendored groot kit and
 shell (sidebar, ⌘K, settings, theme), polling `/api/v1` with react-query
-(jobs every 2 s, backends 5 s, the rest 15 s). The shell's auth store is
+(jobs every 2 s, hosts 5 s, the rest 15 s). The shell's auth store is
 the password-only single-admin override. `make dev` runs the Go API on
 :9700 and Vite on :5173 (proxying /api, /webhook and /health).
 

@@ -622,13 +622,13 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	q := dbgen.New(sc.s.DB)
 	backendRow, err := q.GetBackend(ctx, backendID)
 	if err != nil {
-		sc.provisionFailed(job.ID, backendID, "backend disappeared")
+		sc.provisionFailed(job.ID, backendID, "host disappeared")
 		return
 	}
 
 	be := sc.backendFor(backendID)
 	if be == nil {
-		sc.provisionFailed(job.ID, backendID, "backend is not configured")
+		sc.provisionFailed(job.ID, backendID, "host is not configured")
 		return
 	}
 
@@ -798,7 +798,7 @@ func (sc *scheduler) provisionFailed(jobID, backendID int64, msg string) {
 	}
 	sc.retry[jobID].LastAttempt = time.Now()
 	sc.mu.Unlock()
-	note := fmt.Sprintf("provision failed on backend %d: %s", backendID, msg)
+	note := fmt.Sprintf("provision failed on host %d: %s", backendID, msg)
 	if row.Name != "" {
 		note = "provision failed on " + row.Name + ": " + msg
 	}

@@ -30,7 +30,7 @@ import { CopyButton } from "@/components/copy";
 const schema = z
   .object({
     kind: z.enum(["exedev", "agent"]),
-    name: z.string().min(1, "Give the backend a name"),
+    name: z.string().min(1, "Give the host a name"),
     slots: z.coerce.number().int().min(1, "At least one slot").max(64, "Too many slots"),
     arch: z.enum(["either", "arm64", "amd64"]),
     spendCapDollars: z.coerce.number().min(0, "Cannot be negative"),
@@ -183,12 +183,12 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactNode }) {
       success: (_, v) =>
         v.kind === "agent"
           ? {
-              title: "Mac backend added",
+              title: "Mac host added",
               description: "Run the join command on the Mac to connect it.",
             }
-          : { title: "exe.dev backend added", description: `${v.name} is ready to run jobs.` },
-      errorTitle: "Could not add the backend",
-      fallback: "Unable to add the backend",
+          : { title: "exe.dev host added", description: `${v.name} is ready to run jobs.` },
+      errorTitle: "Could not add the host",
+      fallback: "Unable to add the host",
       invalidate: [keys.backends, keys.router],
       onSuccess: (res, v) => {
         if (v.kind === "agent" && res.joinCode) setJoinCode(res.joinCode);
@@ -208,14 +208,14 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactNode }) {
         {trigger ?? (
           <Button>
             <Plus />
-            Add backend
+            Add host
           </Button>
         )}
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Server className="size-4" /> Add backend
+            <Server className="size-4" /> Add host
           </DialogTitle>
           <DialogDescription>
             A place tiny-ci can boot job VMs: an exe.dev account or a Mac running the agent.
@@ -225,7 +225,7 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactNode }) {
         {joinCode ? (
           <div className="space-y-4">
             <Text className="block">
-              Backend created. Run this on the Mac to connect it:
+              Host created. Run this on the Mac to connect it:
             </Text>
             <JoinCommand code={joinCode} />
             <Button className="w-full" size="lg" onClick={() => onOpenChange(false)}>
@@ -261,14 +261,14 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactNode }) {
             <FormField
               name="spendCapDollars"
               label="Spend cap (USD / month)"
-              hint="0 = no cap. When the cap is reached the backend is skipped."
+              hint="0 = no cap. When the cap is reached the host is skipped."
             >
               <Input type="number" min={0} step="1" placeholder="50" />
             </FormField>
             <TokenField />
             <Button type="submit" size="lg" className="w-full" disabled={create.isPending}>
               {create.isPending ? <Loader2 className="animate-spin" /> : <Plus />}
-              {create.isPending ? "Adding…" : "Add backend"}
+              {create.isPending ? "Adding…" : "Add host"}
             </Button>
           </Form>
         )}

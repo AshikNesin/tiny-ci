@@ -111,7 +111,7 @@ func (h *agentHub) setScheduler(events chan hubEvent) { h.events = events }
 func (h *agentHub) SendToBackend(ctx context.Context, backendID int64, f backend.Frame) error {
 	c := h.connFor(backendID)
 	if c == nil {
-		return fmt.Errorf("no agent connected for backend %d", backendID)
+		return fmt.Errorf("no agent connected for host %d", backendID)
 	}
 	return c.send(ctx, f)
 }
