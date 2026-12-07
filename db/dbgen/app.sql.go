@@ -288,6 +288,15 @@ func (q *Queries) DeleteCache(ctx context.Context, arg DeleteCacheParams) error 
 	return err
 }
 
+const deleteDelivery = `-- name: DeleteDelivery :exec
+DELETE FROM deliveries WHERE id = ?
+`
+
+func (q *Queries) DeleteDelivery(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, deleteDelivery, id)
+	return err
+}
+
 const deleteExpiredGithubFlows = `-- name: DeleteExpiredGithubFlows :exec
 DELETE FROM github_flows WHERE expires_at <= ?
 `
@@ -383,6 +392,17 @@ DELETE FROM sessions WHERE token_hash = ?
 func (q *Queries) DeleteSession(ctx context.Context, tokenHash string) error {
 	_, err := q.db.ExecContext(ctx, deleteSession, tokenHash)
 	return err
+}
+
+const deliverySeen = `-- name: DeliverySeen :one
+SELECT COUNT(*) FROM deliveries WHERE id = ?
+`
+
+func (q *Queries) DeliverySeen(ctx context.Context, id string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, deliverySeen, id)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const getAgentByToken = `-- name: GetAgentByToken :one

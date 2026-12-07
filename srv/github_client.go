@@ -426,8 +426,51 @@ func (s *Server) listInstallationRepos(ctx context.Context, installationID int64
 
 type appDelivery struct {
 	ID         int64  `json:"id"`
+	GUID       string `json:"guid"` // the X-GitHub-Delivery id, shared by redeliveries
 	Event      string `json:"event"`
 	StatusCode int    `json:"status_code"`
+}
+
+// maxDeliveryAttempts: a delivery that failed this often is left alone.
+const maxDeliveryAttempts = 3
+
+// deliveriesToRetry picks one attempt id per failed delivery (the list is
+// newest first): never a delivery that succeeded on any attempt or that
+// tiny-ci already processed, and not after maxDeliveryAttempts failures.
+func deliveriesToRetry(list []appDelivery, processed func(guid string) bool) []int64 {
+	type agg struct {
+		latest   int64
+		failures int
+		ok       bool
+	}
+	byGUID := map[string]*agg{}
+	var order []string
+	for _, d := range list {
+		key := d.GUID
+		if key == "" {
+			key = fmt.Sprint("id:", d.ID)
+		}
+		a := byGUID[key]
+		if a == nil {
+			a = &agg{latest: d.ID}
+			byGUID[key] = a
+			order = append(order, key)
+		}
+		if d.StatusCode < 400 {
+			a.ok = true
+		} else {
+			a.failures++
+		}
+	}
+	var out []int64
+	for _, key := range order {
+		a := byGUID[key]
+		if a.ok || a.failures >= maxDeliveryAttempts || processed(key) {
+			continue
+		}
+		out = append(out, a.latest)
+	}
+	return out
 }
 
 // redeliverFailedDeliveries asks GitHub to redeliver recent failed app
@@ -445,12 +488,14 @@ func (s *Server) redeliverFailedDeliveries(ctx context.Context) (int, error) {
 	if err := s.githubJSON(ctx, http.MethodGet, "/app/hook/deliveries?per_page=50", auth.jwt, nil, &out); err != nil {
 		return 0, err
 	}
+	q := dbgen.New(s.DB)
+	processed := func(guid string) bool {
+		n, err := q.DeliverySeen(ctx, guid)
+		return err == nil && n > 0
+	}
 	redelivered := 0
-	for _, d := range out {
-		if d.StatusCode < 400 {
-			continue
-		}
-		path := fmt.Sprintf("/app/hook/deliveries/%d/attempts", d.ID)
+	for _, id := range deliveriesToRetry(out, processed) {
+		path := fmt.Sprintf("/app/hook/deliveries/%d/attempts", id)
 		if err := s.githubJSON(ctx, http.MethodPost, path, auth.jwt, nil, nil); err != nil {
 			return redelivered, err
 		}

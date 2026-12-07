@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ashiknesin/tiny-ci/backend"
@@ -41,6 +42,7 @@ type scheduler struct {
 	provisioning  map[int64]bool
 	tearing       map[int64]bool
 	retry         map[int64]*jobRetry // placement retry state (placement.go)
+	syncing       atomic.Bool         // a requestSync is running
 	cooldownUntil map[int64]time.Time
 
 	ctx    context.Context
@@ -137,29 +139,27 @@ func (sc *scheduler) backendFor(id int64) backend.Backend { return sc.backends.g
 
 // jobQueued is workflow_job: queued (GH-2): record the job and let the
 // placement pass route it.
-func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) {
+func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) error {
 	q := dbgen.New(sc.s.DB)
 	repo := ev.Repository
 
 	// The repo must belong to a known installation (PRD §7).
 	if ev.Installation == nil || ev.Installation.ID == 0 {
 		slog.Warn("scheduler: job for unknown installation; ignoring", "repo", repo.FullName)
-		return
+		return nil
 	}
 	if _, err := q.UpsertInstallation(ctx, dbgen.UpsertInstallationParams{
 		ID: ev.Installation.ID, AccountLogin: repo.Owner.Login, AccountType: repo.Owner.Type,
 	}); err != nil {
-		slog.Error("scheduler: upsert installation", "error", err)
-		return
+		return fmt.Errorf("upsert installation: %w", err)
 	}
 	if err := upsertRepo(ctx, q, ev.Installation.ID, repo.githubRepo()); err != nil {
-		slog.Error("scheduler: upsert repo", "error", err)
-		return
+		return fmt.Errorf("upsert repo: %w", err)
 	}
 
 	profile, ok := profileFromLabels(ev.WorkflowJob.Labels)
 	if !ok {
-		return // not ours (the webhook handler filtered already)
+		return nil // not ours (the webhook handler filtered already)
 	}
 	labels, _ := json.Marshal(ev.WorkflowJob.Labels)
 	now := time.Now()
@@ -170,8 +170,7 @@ func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) {
 		Labels: string(labels), Profile: profile, QueuedAt: &now,
 	})
 	if err != nil {
-		slog.Error("scheduler: insert job", "error", err)
-		return
+		return fmt.Errorf("insert job: %w", err)
 	}
 	// An upsert: a repeated queued event must not log a second "queued"
 	// (and LastInsertId is stale after the UPDATE branch).
@@ -183,6 +182,7 @@ func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) {
 	// The placement pass fetches the run context (event / fork / branch):
 	// the trust decisions need it, and nothing a job reports does (PRD §7).
 	sc.wakeNow()
+	return nil
 }
 
 // profileFromLabels maps runs-on labels to a profile: `tiny-ci` is the
@@ -958,6 +958,18 @@ func (sc *scheduler) recoverJobs() {
 			go sc.awaitExit(job.ID, inst.ID, inst.ExternalID, inst.BackendID)
 		}
 	}
+}
+
+// requestSync runs syncGithub in the background, at most one at a time:
+// webhook handlers must answer GitHub within its 10-second timeout.
+func (sc *scheduler) requestSync() {
+	if !sc.syncing.CompareAndSwap(false, true) {
+		return // one is running; it reads the latest state
+	}
+	go func() {
+		defer sc.syncing.Store(false)
+		sc.syncGithub()
+	}()
 }
 
 // syncGithub refreshes installations, repos and visibility (PRD §7: a repo

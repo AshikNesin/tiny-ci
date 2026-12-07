@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -655,8 +656,12 @@ func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no such backend")
 		return
 	}
-	if in.Name != "" {
-		b.Name = strings.TrimSpace(in.Name)
+	if name := strings.TrimSpace(in.Name); name != "" {
+		if len(name) > 60 {
+			writeErr(w, http.StatusBadRequest, "name is required (max 60 chars)")
+			return
+		}
+		b.Name = name
 	}
 	if in.Slots != nil && *in.Slots > 0 {
 		b.Slots = *in.Slots
@@ -705,6 +710,35 @@ func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// dropBackendFromRoutes removes a deleted backend from every rule.
+func (s *Server) dropBackendFromRoutes(ctx context.Context, q *dbgen.Queries, backendID int64) error {
+	rows, err := q.ListRoutes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rt := range rows {
+		list := parseRouteBackends(rt.BackendsJson)
+		before := len(list)
+		kept := list[:0]
+		for _, rb := range list {
+			if rb.BackendID != backendID {
+				kept = append(kept, rb)
+			}
+		}
+		if len(kept) == before {
+			continue
+		}
+		raw, _ := json.Marshal(kept)
+		if err := q.UpdateRoute(ctx, dbgen.UpdateRouteParams{
+			MatchRepo: rt.MatchRepo, MatchVisibility: rt.MatchVisibility, MatchProfile: rt.MatchProfile,
+			BackendsJson: string(raw), OverflowWaitSeconds: rt.OverflowWaitSeconds, ID: rt.ID,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleV1DeleteBackend(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -726,6 +760,11 @@ func (s *Server) handleV1DeleteBackend(w http.ResponseWriter, r *http.Request) {
 	if err := q.DeleteBackend(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
+	}
+	// Rules keep working with their other backends; none points at a
+	// backend that no longer exists.
+	if err := s.dropBackendFromRoutes(r.Context(), q, id); err != nil {
+		slog.Error("backend delete: rules not updated", "backend", id, "error", err)
 	}
 	s.audit(r.Context(), "admin", "backend.delete", b.Name)
 	_ = s.scheduler.reloadBackends()

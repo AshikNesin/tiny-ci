@@ -239,6 +239,12 @@ DELETE FROM caches WHERE repo_id = ? AND backend_id = ?;
 -- name: InsertDelivery :execrows
 INSERT OR IGNORE INTO deliveries (id) VALUES (?);
 
+-- name: DeliverySeen :one
+SELECT COUNT(*) FROM deliveries WHERE id = ?;
+
+-- name: DeleteDelivery :exec
+DELETE FROM deliveries WHERE id = ?;
+
 -- name: PurgeOldDeliveries :exec
 DELETE FROM deliveries WHERE received_at < ?;
 

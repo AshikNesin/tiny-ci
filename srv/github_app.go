@@ -281,7 +281,7 @@ func (s *Server) completeGithubInstall(r *http.Request) error {
 	for _, inst := range installations {
 		if inst.ID == id {
 			s.audit(r.Context(), "admin", "github.install", fmt.Sprintf("installation %d", id))
-			s.scheduler.syncGithub()
+			s.scheduler.syncGithub() // the browser lands on Settings: show the repos now
 			return nil
 		}
 	}

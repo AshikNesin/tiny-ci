@@ -83,7 +83,15 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	event := r.Header.Get("X-GitHub-Event")
 	switch event {
 	case "workflow_job":
-		s.handleWorkflowJob(w, r, body)
+		if err := s.handleWorkflowJob(w, r, body); err != nil {
+			// Not recorded after all: GitHub's retry or redelivery (GH-4)
+			// must be processed, not dropped as a replay.
+			if delivery != "" {
+				_ = dbgen.New(s.DB).DeleteDelivery(context.Background(), delivery)
+			}
+			slog.Error("webhook: workflow_job not processed", "delivery", delivery, "error", err)
+			http.Error(w, "not processed; retry", http.StatusInternalServerError)
+		}
 	case "installation", "installation_repositories":
 		s.handleInstallationEvent(w, r, body, event)
 	case "repository":
@@ -130,20 +138,23 @@ func verifyWebhookSignature(body []byte, header, secret string) bool {
 }
 
 // handleWorkflowJob: queued → scheduler.jobQueued; in_progress →
-// jobInProgress; completed → jobCompleted (PRD §4).
-func (s *Server) handleWorkflowJob(w http.ResponseWriter, r *http.Request, body []byte) {
+// jobInProgress; completed → jobCompleted (PRD §4). An error means nothing
+// was written: the caller answers 500 so GitHub delivers it again.
+func (s *Server) handleWorkflowJob(w http.ResponseWriter, r *http.Request, body []byte) error {
 	var ev workflowJobEvent
 	if err := json.Unmarshal(body, &ev); err != nil {
 		http.Error(w, "bad payload", http.StatusBadRequest)
-		return
+		return nil
 	}
 	if _, ours := profileFromLabels(ev.WorkflowJob.Labels); !ours {
 		w.WriteHeader(http.StatusOK) // not a tiny-ci job: ignore
-		return
+		return nil
 	}
 	switch ev.Action {
 	case "queued":
-		s.scheduler.jobQueued(r.Context(), ev)
+		if err := s.scheduler.jobQueued(r.Context(), ev); err != nil {
+			return err
+		}
 	case "in_progress":
 		s.scheduler.jobInProgress(ev.WorkflowJob.ID, ev.WorkflowJob.RunnerName, ev.WorkflowJob.RunnerID)
 	case "completed":
@@ -152,6 +163,7 @@ func (s *Server) handleWorkflowJob(w http.ResponseWriter, r *http.Request, body 
 		// waiting / requested states on hosted runners: not ours.
 	}
 	w.WriteHeader(http.StatusOK)
+	return nil
 }
 
 // handleInstallationEvent keeps installations and their repositories in
@@ -173,7 +185,7 @@ func (s *Server) handleInstallationEvent(w http.ResponseWriter, r *http.Request,
 			_, _ = q.UpsertInstallation(ctx, dbgen.UpsertInstallationParams{
 				ID: ev.Installation.ID, AccountLogin: "", AccountType: "User",
 			})
-			s.scheduler.syncGithub()
+			s.scheduler.requestSync()
 		case "deleted":
 			_ = q.MarkInstallationRemoved(ctx, dbgen.MarkInstallationRemovedParams{
 				RemovedAt: timePtrNow(), ID: ev.Installation.ID,
@@ -209,7 +221,7 @@ func (s *Server) handleInstallationEvent(w http.ResponseWriter, r *http.Request,
 		return
 	case "selected":
 		// selection changed: full resync is the simplest correct answer
-		s.scheduler.syncGithub()
+		s.scheduler.requestSync()
 		w.WriteHeader(http.StatusOK)
 		return
 	default:
@@ -221,7 +233,7 @@ func (s *Server) handleInstallationEvent(w http.ResponseWriter, r *http.Request,
 			slog.Error("webhook: upsert repo", "repo", rp.FullName, "error", err)
 		}
 	}
-	s.scheduler.syncGithub()
+	s.scheduler.requestSync()
 	w.WriteHeader(http.StatusOK)
 }
 
