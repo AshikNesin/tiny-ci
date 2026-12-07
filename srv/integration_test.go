@@ -161,7 +161,18 @@ func newTestEnv(t *testing.T) *testEnv {
 	s.githubWeb = gh.URL
 	t.Cleanup(s.Stop)
 
-	// App row with a real RSA key (the client signs JWTs from it).
+	seedTestApp(t, s)
+
+	env := &testEnv{Server: s, t: t, gh: gh, webhookSecret: testWebhookSecret}
+	env.mux = s.routes()
+	s.Start() // scheduler loops
+	return env
+}
+
+// seedTestApp registers a GitHub App with a real RSA key (the client
+// signs JWTs from it).
+func seedTestApp(t *testing.T, s *Server) {
+	t.Helper()
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	sealedKey, err := encryptSecret(pemBytes)
@@ -172,18 +183,11 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
-	q := dbgen.New(s.DB)
-	if _, err := q.UpsertGithubApp(ctx, dbgen.UpsertGithubAppParams{
+	if _, err := dbgen.New(s.DB).UpsertGithubApp(context.Background(), dbgen.UpsertGithubAppParams{
 		AppID: 42, Slug: "tiny-ci-test", PrivateKey: sealedKey, WebhookSecret: sealedWebhook,
 	}); err != nil {
 		t.Fatal(err)
 	}
-
-	env := &testEnv{Server: s, t: t, gh: gh, webhookSecret: testWebhookSecret}
-	env.mux = s.routes()
-	s.Start() // scheduler loops
-	return env
 }
 
 // seedRepo installs a repository with per-repo settings.

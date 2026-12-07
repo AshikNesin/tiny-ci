@@ -192,31 +192,87 @@ type githubAuth struct {
 	jwt string
 }
 
-// githubAppAuth loads the registered app and signs an app JWT.
-func (s *Server) githubAppAuth(ctx context.Context) (githubAuth, error) {
+// appJWTReuse is how long a signed app JWT is reused (it is valid for 10
+// minutes; the token cache drops entries with under a minute left).
+const appJWTReuse = 8 * time.Minute
+
+// githubAppAuth loads the registered app and an app JWT. The JWT is signed
+// once and reused for a few minutes instead of decrypting the key and
+// signing on every call. refresh forces a fresh one (after a 401).
+func (s *Server) githubAppAuth(ctx context.Context, refresh bool) (githubAuth, error) {
 	app, err := dbgen.New(s.DB).GetGithubApp(ctx)
 	if err != nil {
 		return githubAuth{}, errNoGithubApp
+	}
+	key := fmt.Sprintf("jwt:%d", app.AppID)
+	if !refresh {
+		if tok, ok := s.githubTokens.get(key); ok {
+			return githubAuth{app: app, jwt: tok}, nil
+		}
 	}
 	pemText, err := decryptSecret(app.PrivateKey)
 	if err != nil {
 		return githubAuth{}, fmt.Errorf("GitHub App private key: %w", err)
 	}
-	key, err := parseAppKey(pemText)
+	pk, err := parseAppKey(pemText)
 	if err != nil {
 		return githubAuth{}, err
 	}
-	tok, err := signAppJWT(app.AppID, key)
+	tok, err := signAppJWT(app.AppID, pk)
 	if err != nil {
 		return githubAuth{}, err
 	}
+	s.githubTokens.put(key, tok, time.Now().Add(appJWTReuse+time.Minute))
 	return githubAuth{app: app, jwt: tok}, nil
+}
+
+// unauthorized reports whether err is GitHub refusing the credential, the
+// one failure worth a single retry with a freshly minted one (a cached
+// token can be revoked early, e.g. after the app's key is rotated).
+func unauthorized(err error) bool {
+	var ge *githubError
+	return errors.As(err, &ge) && ge.Status == http.StatusUnauthorized
+}
+
+// appCall calls the API as the app itself (JWT), retrying once with a
+// freshly signed JWT on 401.
+func (s *Server) appCall(ctx context.Context, method, path string, body, out any) error {
+	auth, err := s.githubAppAuth(ctx, false)
+	if err != nil {
+		return err
+	}
+	err = s.githubJSON(ctx, method, path, auth.jwt, body, out)
+	if !unauthorized(err) {
+		return err
+	}
+	if auth, err = s.githubAppAuth(ctx, true); err != nil {
+		return err
+	}
+	return s.githubJSON(ctx, method, path, auth.jwt, body, out)
+}
+
+// installationCall calls the API as an installation, retrying once with a
+// freshly minted installation token on 401. A 401 means GitHub did not act
+// on the request, so the retry is safe for writes too.
+func (s *Server) installationCall(ctx context.Context, installationID int64, method, path string, body, out any) error {
+	token, err := s.installationToken(ctx, installationID, false)
+	if err != nil {
+		return err
+	}
+	err = s.githubJSON(ctx, method, path, token, body, out)
+	if !unauthorized(err) {
+		return err
+	}
+	if token, err = s.installationToken(ctx, installationID, true); err != nil {
+		return err
+	}
+	return s.githubJSON(ctx, method, path, token, body, out)
 }
 
 // installationToken mints (or reuses) an installation token with the
 // permissions tiny-ci needs: runner administration, actions read and repo
 // metadata. Minted on demand, cached in memory only, never stored.
-func (s *Server) installationToken(ctx context.Context, auth githubAuth, installationID int64, refresh bool) (string, error) {
+func (s *Server) installationToken(ctx context.Context, installationID int64, refresh bool) (string, error) {
 	key := fmt.Sprintf("inst:%d", installationID)
 	if !refresh {
 		if t, ok := s.githubTokens.get(key); ok {
@@ -232,7 +288,7 @@ func (s *Server) installationToken(ctx context.Context, auth githubAuth, install
 		"actions":        "read",
 		"administration": "write",
 	}}
-	if err := s.githubJSON(ctx, http.MethodPost, fmt.Sprintf("/app/installations/%d/access_tokens", installationID), auth.jwt, body, &out); err != nil {
+	if err := s.appCall(ctx, http.MethodPost, fmt.Sprintf("/app/installations/%d/access_tokens", installationID), body, &out); err != nil {
 		return "", err
 	}
 	if out.Token == "" {
@@ -248,14 +304,6 @@ func (s *Server) installationToken(ctx context.Context, auth githubAuth, install
 // returns its encoded JIT config (GH-3). name becomes the runner name seen
 // in GitHub and in the in_progress webhook.
 func (s *Server) mintJITRunner(ctx context.Context, installationID int64, owner, repo, name, label string) (runnerID int64, jitConfig string, err error) {
-	auth, err := s.githubAppAuth(ctx)
-	if err != nil {
-		return 0, "", err
-	}
-	token, err := s.installationToken(ctx, auth, installationID, false)
-	if err != nil {
-		return 0, "", err
-	}
 	var out struct {
 		Runner struct {
 			ID   int64  `json:"id"`
@@ -271,7 +319,7 @@ func (s *Server) mintJITRunner(ctx context.Context, installationID int64, owner,
 		"work_folder":     "_work",
 	}
 	path := fmt.Sprintf("/repos/%s/%s/actions/runners/generate-jitconfig", owner, repo)
-	if err := s.githubJSON(ctx, http.MethodPost, path, token, body, &out); err != nil {
+	if err := s.installationCall(ctx, installationID, http.MethodPost, path, body, &out); err != nil {
 		return 0, "", err
 	}
 	if out.EncodedJITConfig == "" {
@@ -284,16 +332,8 @@ func (s *Server) mintJITRunner(ctx context.Context, installationID int64, owner,
 // already cleaned up (the ephemeral runner deregisters itself after its
 // job; this is the fallback).
 func (s *Server) deleteRunnerRecord(ctx context.Context, installationID int64, owner, repo string, runnerID int64) error {
-	auth, err := s.githubAppAuth(ctx)
-	if err != nil {
-		return err
-	}
-	token, err := s.installationToken(ctx, auth, installationID, false)
-	if err != nil {
-		return err
-	}
 	path := fmt.Sprintf("/repos/%s/%s/actions/runners/%d", owner, repo, runnerID)
-	if err := s.githubJSON(ctx, http.MethodDelete, path, token, nil, nil); err != nil {
+	if err := s.installationCall(ctx, installationID, http.MethodDelete, path, nil, nil); err != nil {
 		var ge *githubError
 		if errors.As(err, &ge) && ge.Status == http.StatusNotFound {
 			return nil // already gone
@@ -318,14 +358,6 @@ type runContext struct {
 // repository the head commit lives in. A fork PR has head_repository ≠ the
 // target repo.
 func (s *Server) getRunContext(ctx context.Context, installationID int64, owner, repo string, runID int64) (runContext, error) {
-	auth, err := s.githubAppAuth(ctx)
-	if err != nil {
-		return runContext{}, err
-	}
-	token, err := s.installationToken(ctx, auth, installationID, false)
-	if err != nil {
-		return runContext{}, err
-	}
 	var out struct {
 		Event          string `json:"event"`
 		HeadBranch     string `json:"head_branch"`
@@ -335,7 +367,7 @@ func (s *Server) getRunContext(ctx context.Context, installationID int64, owner,
 		} `json:"head_repository"`
 	}
 	path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d", owner, repo, runID)
-	if err := s.githubJSON(ctx, http.MethodGet, path, token, nil, &out); err != nil {
+	if err := s.installationCall(ctx, installationID, http.MethodGet, path, nil, &out); err != nil {
 		return runContext{}, err
 	}
 	return runContext{
@@ -357,17 +389,22 @@ type githubInstallation struct {
 	} `json:"account"`
 }
 
-// listInstallations returns every installation of the app (JWT auth).
+// listInstallations returns every installation of the app (JWT auth),
+// following pages: an account with more than 100 installations must not
+// lose the rest from the resync.
 func (s *Server) listInstallations(ctx context.Context) ([]githubInstallation, error) {
-	auth, err := s.githubAppAuth(ctx)
-	if err != nil {
-		return nil, err
+	var all []githubInstallation
+	for page := 1; page <= 50; page++ {
+		var out []githubInstallation
+		if err := s.appCall(ctx, http.MethodGet, fmt.Sprintf("/app/installations?per_page=100&page=%d", page), nil, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out...)
+		if len(out) < 100 {
+			break
+		}
 	}
-	var out []githubInstallation
-	if err := s.githubJSON(ctx, http.MethodGet, "/app/installations?per_page=100", auth.jwt, nil, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return all, nil
 }
 
 type githubRepo struct {
@@ -383,14 +420,6 @@ type githubRepo struct {
 // listInstallationRepos returns the repositories an installation covers
 // (upsertRepo normalizes them).
 func (s *Server) listInstallationRepos(ctx context.Context, installationID int64) ([]githubRepo, error) {
-	auth, err := s.githubAppAuth(ctx)
-	if err != nil {
-		return nil, err
-	}
-	token, err := s.installationToken(ctx, auth, installationID, false)
-	if err != nil {
-		return nil, err
-	}
 	repos := make([]githubRepo, 0, 100)
 	for page := 1; page <= 50; page++ {
 		var out struct {
@@ -405,7 +434,7 @@ func (s *Server) listInstallationRepos(ctx context.Context, installationID int64
 				DefaultBranch string                 `json:"default_branch"`
 			} `json:"repositories"`
 		}
-		if err := s.githubJSON(ctx, http.MethodGet, fmt.Sprintf("/installation/repositories?per_page=100&page=%d", page), token, nil, &out); err != nil {
+		if err := s.installationCall(ctx, installationID, http.MethodGet, fmt.Sprintf("/installation/repositories?per_page=100&page=%d", page), nil, &out); err != nil {
 			return nil, err
 		}
 		for _, r := range out.Repositories {
@@ -477,15 +506,11 @@ func deliveriesToRetry(list []appDelivery, processed func(guid string) bool) []i
 // webhook deliveries. Called on start and every few minutes by the
 // scheduler's reconcile loop.
 func (s *Server) redeliverFailedDeliveries(ctx context.Context) (int, error) {
-	auth, err := s.githubAppAuth(ctx)
-	if err != nil {
+	var out []appDelivery
+	if err := s.appCall(ctx, http.MethodGet, "/app/hook/deliveries?per_page=50", nil, &out); err != nil {
 		if errors.Is(err, errNoGithubApp) {
 			return 0, nil
 		}
-		return 0, err
-	}
-	var out []appDelivery
-	if err := s.githubJSON(ctx, http.MethodGet, "/app/hook/deliveries?per_page=50", auth.jwt, nil, &out); err != nil {
 		return 0, err
 	}
 	q := dbgen.New(s.DB)
@@ -496,7 +521,7 @@ func (s *Server) redeliverFailedDeliveries(ctx context.Context) (int, error) {
 	redelivered := 0
 	for _, id := range deliveriesToRetry(out, processed) {
 		path := fmt.Sprintf("/app/hook/deliveries/%d/attempts", id)
-		if err := s.githubJSON(ctx, http.MethodPost, path, auth.jwt, nil, nil); err != nil {
+		if err := s.appCall(ctx, http.MethodPost, path, nil, nil); err != nil {
 			return redelivered, err
 		}
 		redelivered++
