@@ -12,3 +12,6 @@ web/dist/*
 # Scratch
 .amp/
 /tmp/
+
+# Dependencies (pnpm install restores them)
+node_modules/
