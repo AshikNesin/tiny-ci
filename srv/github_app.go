@@ -242,6 +242,7 @@ func (s *Server) completeGithubManifest(r *http.Request) error {
 		return err
 	}
 	s.githubTokens.clear()
+	s.audit(ctx, "admin", "github.connect", fmt.Sprintf("app %s (%d)", conv.Slug, conv.ID))
 	return nil
 }
 
@@ -279,6 +280,7 @@ func (s *Server) completeGithubInstall(r *http.Request) error {
 	}
 	for _, inst := range installations {
 		if inst.ID == id {
+			s.audit(r.Context(), "admin", "github.install", fmt.Sprintf("installation %d", id))
 			s.scheduler.syncGithub()
 			return nil
 		}

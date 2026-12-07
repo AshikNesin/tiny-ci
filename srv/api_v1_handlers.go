@@ -65,8 +65,12 @@ func (s *Server) handleV1Login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.validPassword(body.Password) {
-		time.Sleep(300 * time.Millisecond) // slow brute force
+	ok, wait := s.checkPassword(r, body.Password)
+	if wait > 0 {
+		writeThrottled(w, wait)
+		return
+	}
+	if !ok {
 		writeEnvelopeErr(w, http.StatusUnauthorized, "BAD_CREDENTIALS", "Wrong password.")
 		return
 	}
@@ -95,7 +99,12 @@ func (s *Server) handleV1ChangePassword(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.validPassword(body.Current) {
+	ok, wait := s.checkPassword(r, body.Current)
+	if wait > 0 {
+		writeThrottled(w, wait)
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusForbidden, "current password is wrong")
 		return
 	}
@@ -112,7 +121,17 @@ func (s *Server) handleV1ChangePassword(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
-	s.audit(r.Context(), "admin", "password.change", "")
+	// Every other session ends with the old password; this browser gets a
+	// fresh one.
+	if err := dbgen.New(s.DB).DeleteAllSessions(r.Context()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if err := s.setSession(w, r); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "password.change", "other sessions signed out")
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
@@ -734,6 +753,7 @@ func (s *Server) handleV1JoinCode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
+	s.audit(r.Context(), "admin", "agent.join_code", b.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"code": code})
 }
 
