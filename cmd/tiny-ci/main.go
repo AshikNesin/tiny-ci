@@ -65,6 +65,7 @@ Usage:
   tiny-ci serve [flags]        run the control plane
   tiny-ci agent [flags]        run the Mac agent
   tiny-ci join <code> [flags]  exchange a join code for an agent token
+                               (also: tiny-ci agent join <code> [flags])
   tiny-ci version
 
 Serve flags:
@@ -77,9 +78,12 @@ Agent flags:
   -config     agent config path (default ~/.config/tiny-ci/agent.json)
   -fake       fake VMs (development; also TINY_CI_FAKE_VMS=1)
   -slots      concurrent VM slots on this machine
+  -vm-tool    auto, container or orbstack (env TINY_CI_VM_TOOL; default:
+              "vm_tool" in the config, then auto: Apple's container if
+              installed, otherwise OrbStack)
 
 Join flags:
-  -server     control plane base URL (required)
+  -server     control plane base URL (required; env TINY_CI_SERVER)
   -name       machine name shown in the dashboard (default: hostname)
   -install    also install the launchd service (macOS)
   -config     where to store the token (default ~/.config/tiny-ci/agent.json)
@@ -116,10 +120,16 @@ func cmdServe(args []string) error {
 }
 
 func cmdAgent(args []string) error {
+	// `tiny-ci agent join <code>` is the spelling the dashboard and the
+	// PRD show; it is the same command as `tiny-ci join <code>`.
+	if len(args) > 0 && args[0] == "join" {
+		return cmdJoin(args[1:])
+	}
 	fs := flag.NewFlagSet("agent", flag.ExitOnError)
 	configPath := fs.String("config", agent.DefaultConfigPath(), "agent config path")
 	fake := fs.Bool("fake", false, "use fake VMs (development)")
 	slots := fs.Int("slots", 2, "concurrent VM slots on this machine")
+	vmTool := fs.String("vm-tool", envOr("TINY_CI_VM_TOOL", ""), "auto, container or orbstack (default: agent.json, then auto)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -133,7 +143,10 @@ func cmdAgent(args []string) error {
 	if *fake {
 		_ = os.Setenv("TINY_CI_FAKE_VMS", "1")
 	}
-	vm, err := agent.NewVMManager()
+	if *vmTool != "" {
+		cfg.VMTool = *vmTool
+	}
+	vm, err := agent.NewVMManager(cfg.VMTool)
 	if err != nil {
 		return err
 	}
@@ -145,16 +158,25 @@ func cmdAgent(args []string) error {
 
 func cmdJoin(args []string) error {
 	fs := flag.NewFlagSet("join", flag.ExitOnError)
-	server := fs.String("server", "", "control plane base URL")
+	server := fs.String("server", envOr("TINY_CI_SERVER", ""), "control plane base URL")
 	name := fs.String("name", "", "machine name shown in the dashboard")
 	install := fs.Bool("install", false, "also install the launchd service (macOS)")
 	configPath := fs.String("config", agent.DefaultConfigPath(), "agent config path")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+	// The flag package stops at the first positional argument, so parse
+	// again after the code: `join <code> --server … --install` (the order
+	// the README shows) works as well as flags-first.
 	code := ""
-	if fs.NArg() > 0 {
-		code = fs.Arg(0)
+	for {
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		if code == "" {
+			code = fs.Arg(0)
+		}
+		args = fs.Args()[1:]
 	}
 	return agent.Join(*server, code, *name, *configPath, *install)
 }

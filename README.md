@@ -27,7 +27,7 @@ jobs:
 | Job state machine with SQLite persistence, restart recovery | ✅ |
 | Router: ordered rules, overflow wait, per-rule slots, arch, spend caps | ✅ |
 | exe.dev backend client (create/start/destroy/list by tag) | ✅ code, ⏳ needs the spike |
-| Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ⏳ `container` CLI needs a Mac |
+| Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ✅ OrbStack, ⏳ `container` CLI needs a Mac |
 | Fork PR policy, cache trust rule, public-repo placement (SEC-1) | ✅ |
 | Dashboard: Jobs / Router / Backends / Profiles / Caches / Repositories | ✅ |
 | Missed-webhook redelivery (GH-4), installation/repo resync | ✅ |
@@ -80,6 +80,9 @@ just without GitHub, a Mac or exe.dev behind it. Sign in with
    ```
    tiny-ci agent join <code> --server https://tiny-ci.example.com --install
    ```
+
+   See [docs/mac-agent.md](docs/mac-agent.md) for the launchd service,
+   starting after a reboot, logs and uninstalling.
 
 4. **Set the route** — the Router page. The PRD §3 defaults are seeded:
    public repos → exe.dev, private repos → Mac first with overflow to

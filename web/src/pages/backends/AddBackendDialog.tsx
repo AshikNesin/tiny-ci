@@ -136,7 +136,7 @@ function TokenField() {
 
 /** The join command an agent backend is onboarded with. */
 export function JoinCommand({ code, className }: { code: string; className?: string }) {
-  const command = `tiny-ci agent join ${code}`;
+  const command = `tiny-ci agent join ${code} --server ${window.location.origin} --install`;
   return (
     <div className={className}>
       <div className="flex items-center gap-2 rounded-xl bg-muted/50 p-3">
@@ -145,8 +145,8 @@ export function JoinCommand({ code, className }: { code: string; className?: str
         <CopyButton text={command} what="Join command" label="Copy join command" className="ml-auto" />
       </div>
       <Text variant="meta" className="mt-1.5 block">
-        Run this once on the Mac. It installs a launchd service under a dedicated user and the
-        machine appears here when it connects.
+        Run this once on the Mac, within 15 minutes. It installs a launchd service for the
+        current user and the machine appears here when it connects.
       </Text>
     </div>
   );

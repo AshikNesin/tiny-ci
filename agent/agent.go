@@ -1,7 +1,7 @@
 // Package agent is `tiny-ci agent`: the process that runs on the Mac mini
 // and dials out to the control plane over one WebSocket (PRD §10). It
 // creates and destroys per-job Linux VMs through a vmManager — Apple's
-// `container` tool on macOS, a fake for development and tests — and never
+// `container` tool or OrbStack on macOS, a fake for development and tests — and never
 // accepts inbound connections.
 package agent
 
@@ -28,6 +28,8 @@ type Config struct {
 	Token  string `json:"token"`  // agent bearer token
 	Name   string `json:"name"`   // machine name shown in the dashboard
 	Slots  int    `json:"slots"`  // concurrent VM slots on this machine
+	// VMTool is "auto" (default), "container" or "orbstack".
+	VMTool string `json:"vm_tool,omitempty"`
 }
 
 // VMManager is what actually runs job VMs on the machine.
@@ -147,7 +149,7 @@ func (a *Agent) send(f backend.Frame) error {
 func (a *Agent) handleFrame(ctx context.Context, f backend.Frame) {
 	switch f.Type {
 	case "ping":
-		_ = a.send(backend.Frame{Type: "pong", VMs: len(a.vm.List()), Slots: a.cfg.Slots})
+		_ = a.send(backend.Frame{Type: "pong", VMs: len(a.vm.List()), Slots: a.cfg.Slots, VMTool: a.vm.Tool()})
 	case "create":
 		spec := backend.Spec{}
 		if f.Spec != nil {

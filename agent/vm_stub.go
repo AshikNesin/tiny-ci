@@ -8,6 +8,6 @@ package agent
 
 import "fmt"
 
-func newOSVMManager() (VMManager, error) {
+func newOSVMManager(tool string) (VMManager, error) {
 	return nil, fmt.Errorf("this machine is not a Mac: tiny-ci agent needs macOS (Apple's container tool), or set TINY_CI_FAKE_VMS=1 for development")
 }

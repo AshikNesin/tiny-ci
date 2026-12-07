@@ -98,15 +98,20 @@ func (m *fakeManager) List() []string {
 // `tiny-ci agent --fake`.
 func NewFakeManager() VMManager { return newFakeManager() }
 
-// newVMManager picks the machine's VM implementation: Apple's container
-// tool on macOS; the fake when explicitly enabled (dev, CI, -demo).
-func newVMManager() (VMManager, error) {
+// The VM tools a Mac agent can drive (agent.json "vm_tool", --vm-tool).
+const (
+	VMToolAuto      = "auto"
+	VMToolContainer = "container"
+	VMToolOrbstack  = "orbstack"
+)
+
+// NewVMManager picks the machine's VM implementation for `tiny-ci agent`:
+// the fake when explicitly enabled (dev, CI, -demo), otherwise the named
+// tool, where "" or "auto" means Apple's container if it is installed and
+// OrbStack if only that is.
+func NewVMManager(tool string) (VMManager, error) {
 	if os.Getenv("TINY_CI_FAKE_VMS") == "1" {
 		return newFakeManager(), nil
 	}
-	return newOSVMManager()
+	return newOSVMManager(tool)
 }
-
-// NewVMManager picks the machine's VM implementation for `tiny-ci agent`
-// (fake mode included).
-func NewVMManager() (VMManager, error) { return newVMManager() }
