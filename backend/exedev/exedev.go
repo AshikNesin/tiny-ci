@@ -158,7 +158,7 @@ func (b *Backend) exec(ctx context.Context, command string) ([]byte, int, error)
 
 func newVMCommand(name string, cpu, memoryMB, diskGB int, image string) string {
 	var sb strings.Builder
-	sb.WriteString("new --standalone")
+	sb.WriteString("new")
 	fmt.Fprintf(&sb, " --name=%s --tag=%s", name, Tag)
 	if cpu > 0 {
 		fmt.Fprintf(&sb, " --cpu=%d", cpu)
