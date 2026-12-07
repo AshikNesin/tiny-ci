@@ -1,19 +1,17 @@
-// Package exedev is the exe.dev backend (PRD §6): standalone sandbox VMs
-// created through the HTTPS API (`POST https://exe.dev/exec`, bearer token,
-// the request body is the CLI command). exe.dev's API is documented at
-// https://exe.dev/docs/https-api; the exact response shapes of `new` and
-// `ls --json` are pending the phase-0 spike, so parsing is tolerant and
-// every command builder is unit-tested.
+// Package exedev implements backend.Backend using the exe.dev HTTPS API.
 package exedev
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,107 +20,146 @@ import (
 
 const (
 	DefaultBaseURL = "https://exe.dev"
-	// VM tag so tiny-ci can find its own VMs (and a scoped API token can
-	// be limited to them): `--tag=tiny-ci`, PRD §6.
-	Tag = "tiny-ci"
-	// The runner lives in the warm image at /home/exedev/actions-runner
-	// (exe.dev's own GH-runner recipe, docs/use-case-gh-action-runner).
-	runnerDir = "/home/exedev/actions-runner"
+	Tag            = "tiny-ci"
+	runnerDir      = "/home/exedev/actions-runner"
 )
 
-// Options configures the client.
 type Options struct {
 	Token   string
-	BaseURL string       // default https://exe.dev; tests point it at a fake
-	HTTP    *http.Client // default 120s timeout (long `new`/`ssh` calls)
+	BaseURL string
+	HTTP    *http.Client
 }
 
-// Backend implements backend.Backend against exe.dev's HTTPS API.
 type Backend struct {
 	token     string
 	base      string
 	client    *http.Client
-	pollEvery time.Duration // Wait's poll interval (tests shorten it)
+	pollEvery time.Duration
 }
 
 func New(opt Options) *Backend {
 	if opt.BaseURL == "" {
 		opt.BaseURL = DefaultBaseURL
 	}
+	// `new` can take up to nine minutes. Callers may set a shorter context.
 	if opt.HTTP == nil {
-		opt.HTTP = &http.Client{Timeout: 120 * time.Second}
+		opt.HTTP = &http.Client{Timeout: 10 * time.Minute}
 	}
 	return &Backend{token: opt.Token, base: strings.TrimRight(opt.BaseURL, "/"), client: opt.HTTP, pollEvery: 15 * time.Second}
 }
 
-// ---- API plumbing ----
-
-// ndjsonLine is one line of the x-ndjson response: base64 output parts,
-// then the exit code (https://exe.dev/docs/https-api-run-on-vm).
 type ndjsonLine struct {
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
-	ExitCode *int   `json:"exit_code"`
-	Error    string `json:"error"`
+	Stdout   *string `json:"stdout"`
+	Stderr   *string `json:"stderr"`
+	ExitCode *int    `json:"exit_code"`
+	Error    *string `json:"error"`
 }
 
-// exec runs one CLI command over POST /exec and returns its combined
-// stdout plus the command's exit code. stderr is discarded (logged by the
-// caller through err when the command fails hard).
-func (b *Backend) exec(ctx context.Context, command string) (stdout []byte, exit int, err error) {
+// Ordinary commands return a JSON value directly. Only ssh requests negotiate
+// NDJSON, whose output records contain base64 and must end with a terminal event.
+func (b *Backend) exec(ctx context.Context, command string) ([]byte, int, error) {
+	ssh := strings.HasPrefix(command, "ssh ")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.base+"/exec", strings.NewReader(command))
 	if err != nil {
 		return nil, -1, err
 	}
 	req.Header.Set("Authorization", "Bearer "+b.token)
-	req.Header.Set("Accept", "application/x-ndjson")
+	if ssh {
+		req.Header.Set("Accept", "application/x-ndjson")
+	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, -1, fmt.Errorf("exe.dev unreachable: %w", err)
+		return nil, -1, fmt.Errorf("exe.dev request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return nil, -1, fmt.Errorf("exe.dev %d on /exec: %s", resp.StatusCode, bytes.TrimSpace(body))
+		// Do not echo a response which might contain a runner credential.
+		return nil, -1, fmt.Errorf("exe.dev /exec returned HTTP %d", resp.StatusCode)
 	}
-
-	var out bytes.Buffer
-	exit = -1
-	dec := json.NewDecoder(resp.Body)
-	for dec.More() {
-		var line ndjsonLine
-		if err := dec.Decode(&line); err != nil {
-			return nil, -1, fmt.Errorf("exe.dev sent a malformed response: %w", err)
+	if !ssh {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
+		if err != nil {
+			return nil, -1, fmt.Errorf("exe.dev reading response: %w", err)
+		}
+		if len(raw) > 8<<20 {
+			return nil, -1, errors.New("exe.dev JSON response too large")
+		}
+		if !json.Valid(raw) {
+			return nil, -1, errors.New("exe.dev sent invalid JSON")
+		}
+		return raw, 0, nil
+	}
+	var out, stderr bytes.Buffer
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 4096), 8<<20)
+	finished := false
+	exit := -1
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		if finished {
+			return nil, -1, errors.New("exe.dev SSH data after terminal event")
+		}
+		var event ndjsonLine
+		if err := json.Unmarshal(line, &event); err != nil {
+			return nil, -1, fmt.Errorf("exe.dev malformed SSH event: %w", err)
+		}
+		count := 0
+		if event.Stdout != nil {
+			count++
+		}
+		if event.Stderr != nil {
+			count++
+		}
+		if event.ExitCode != nil {
+			count++
+		}
+		if event.Error != nil {
+			count++
+		}
+		if count != 1 {
+			return nil, -1, errors.New("exe.dev invalid SSH event")
 		}
 		switch {
-		case line.ExitCode != nil:
-			exit = *line.ExitCode
-		case line.Stdout != "":
-			raw, err := base64.StdEncoding.DecodeString(line.Stdout)
-			if err != nil {
-				return nil, -1, fmt.Errorf("exe.dev stdout is not base64")
+		case event.Stdout != nil || event.Stderr != nil:
+			s := event.Stdout
+			target := &out
+			if s == nil {
+				s = event.Stderr
+				target = &stderr
 			}
-			out.Write(raw)
-		case line.Error != "":
-			return nil, -1, fmt.Errorf("exe.dev: %s", line.Error)
+			decoded, err := base64.StdEncoding.DecodeString(*s)
+			if err != nil {
+				return nil, -1, errors.New("exe.dev SSH output is not base64")
+			}
+			_, _ = target.Write(decoded)
+		case event.Error != nil:
+			// Error text may contain command arguments, including the JIT config.
+			return nil, -1, errors.New("exe.dev SSH stream reported an error")
+		case event.ExitCode != nil:
+			if *event.ExitCode < 0 {
+				return nil, -1, errors.New("exe.dev SSH exit code is invalid")
+			}
+			exit = *event.ExitCode
+			finished = true
 		}
 	}
-	if exit == -1 {
-		return nil, -1, fmt.Errorf("exe.dev never reported an exit code")
+	if err := scanner.Err(); err != nil {
+		return nil, -1, fmt.Errorf("exe.dev reading SSH stream: %w", err)
 	}
+	if !finished {
+		return nil, -1, errors.New("exe.dev SSH stream ended without exit status")
+	}
+	// Callers care about the status, and start failure must not expose JIT data.
 	return out.Bytes(), exit, nil
 }
 
-// ---- command builders (unit-tested) ----
-
-// newVMCommand builds the `new` command for one job VM (PRD §6):
-// a standalone sandbox VM named tci-<id>, tagged tiny-ci, shaped by the
-// profile. image is the warm image (golden VM copy or container image).
 func newVMCommand(name string, cpu, memoryMB, diskGB int, image string) string {
 	var sb strings.Builder
 	sb.WriteString("new --standalone")
-	fmt.Fprintf(&sb, " --name=%s", name)
-	fmt.Fprintf(&sb, " --tag=%s", Tag)
+	fmt.Fprintf(&sb, " --name=%s --tag=%s", name, Tag)
 	if cpu > 0 {
 		fmt.Fprintf(&sb, " --cpu=%d", cpu)
 	}
@@ -138,138 +175,70 @@ func newVMCommand(name string, cpu, memoryMB, diskGB int, image string) string {
 	return sb.String()
 }
 
-// startRunnerCommand starts the one-job runner inside the VM, detached so
-// it survives the HTTPS request ending (exe.dev stops commands when the
-// client disconnects; PRD §6 "control plane runs the start command over
-// exe.dev's run-on-VM API").
-//
-// The JIT config is base64url-safe — no quoting hazard through exe.dev's
-// two shell parsers (lobby lexer + the VM's sshd-like parser).
 func startRunnerCommand(vmName, jitConfig string) string {
-	return fmt.Sprintf("ssh %s \"cd %s && setsid nohup ./run.sh --jitconfig %s >/runner.log 2>&1 & echo started\"",
-		vmName, runnerDir, jitConfig)
+	return fmt.Sprintf("ssh %s \"cd %s && setsid nohup ./run.sh --jitconfig %s >/tmp/tiny-ci-runner.log 2>&1 & echo started\"", vmName, runnerDir, jitConfig)
 }
+func runnerAliveCommand(vmName string) string { return fmt.Sprintf("ssh %s pgrep -f run.sh", vmName) }
+func rmCommand(vmName string) string          { return "rm " + vmName }
 
-// runnerAliveCommand reports whether the runner process is still in the
-// VM (exit 0 = running, 1 = gone): the runner is ephemeral and exits
-// after its single job, which is how Wait detects the job's end when
-// GitHub's webhooks are late.
-func runnerAliveCommand(vmName string) string {
-	return fmt.Sprintf("ssh %s pgrep -f run.sh", vmName)
-}
+var vmNameRE = regexp.MustCompile(`^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?$`)
+var imageRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@+\-]*$`)
+var jitRE = regexp.MustCompile(`^[a-zA-Z0-9_+/=-]+$`)
 
-func rmCommand(vmName string) string { return "rm " + vmName }
+func validVMName(s string) bool { return len(s) > 0 && len(s) <= 63 && vmNameRE.MatchString(s) }
 
-// ---- backend.Backend ----
-
-// Capacity is a liveness probe for exe.dev: slot accounting is the
-// scheduler's (the instances table), since exe.dev VMs share plan capacity
-// rather than fixed slots.
 func (b *Backend) Capacity(ctx context.Context) (int, int, error) {
-	_, exit, err := b.exec(ctx, "whoami")
+	_, _, err := b.exec(ctx, "whoami")
 	if err != nil {
 		return 0, 0, err
-	}
-	if exit != 0 {
-		return 0, 0, fmt.Errorf("exe.dev whoami exited %d", exit)
 	}
 	return 1, 1, nil
 }
 
-// Create makes a new standalone VM and starts the runner in it.
 func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instance, error) {
-	// 1. the VM (PRD: "about one second"; allow minutes for a cold pool).
-	out, exit, err := b.exec(ctx, newVMCommand(spec.Name, spec.CPU, spec.MemoryMB, spec.DiskGB, spec.Image))
+	if !validVMName(spec.Name) {
+		return backend.Instance{}, errors.New("invalid exe.dev VM name")
+	}
+	if spec.Image != "" && !imageRE.MatchString(spec.Image) {
+		return backend.Instance{}, errors.New("invalid exe.dev image")
+	}
+	if !jitRE.MatchString(spec.JITConfig) {
+		return backend.Instance{}, errors.New("invalid runner JIT config")
+	}
+	if spec.CPU < 0 || spec.MemoryMB < 0 || spec.DiskGB < 0 {
+		return backend.Instance{}, errors.New("invalid VM resources")
+	}
+	out, _, err := b.exec(ctx, newVMCommand(spec.Name, spec.CPU, spec.MemoryMB, spec.DiskGB, spec.Image))
 	if err != nil {
-		return backend.Instance{}, err
+		return backend.Instance{}, fmt.Errorf("exe.dev creation failed or is indeterminate; reconcile %s before retry: %w", spec.Name, err)
 	}
-	if exit != 0 {
-		return backend.Instance{}, fmt.Errorf("exe.dev new exited %d: %s", exit, strings.TrimSpace(string(out)))
+	var created struct {
+		VMName string `json:"vm_name"`
 	}
-	name := parseVMName(out)
-	if name == "" {
-		name = spec.Name // trust our own name when the reply is unclear
+	if err := json.Unmarshal(out, &created); err != nil || created.VMName != spec.Name {
+		// Never delete an unverified or different name. A VM may have been
+		// created despite a truncated/malformed response: manual reconciliation.
+		return backend.Instance{}, fmt.Errorf("exe.dev creation response did not confirm %s; reconcile before retry", spec.Name)
 	}
-
-	// 2. the runner, detached. Cache attach (phase 3) will wrap this with
-	// the cache download step.
-	out, exit, err = b.exec(ctx, startRunnerCommand(name, spec.JITConfig))
-	if err != nil {
-		_, _, _ = b.exec(ctx, rmCommand(name))
-		return backend.Instance{}, err
+	_, exit, startErr := b.exec(ctx, startRunnerCommand(spec.Name, spec.JITConfig))
+	if startErr == nil && exit != 0 {
+		startErr = fmt.Errorf("runner start exited %d", exit)
 	}
-	if exit != 0 {
-		_, _, _ = b.exec(ctx, rmCommand(name))
-		return backend.Instance{}, fmt.Errorf("exe.dev could not start the runner (exit %d): %s", exit, strings.TrimSpace(string(out)))
-	}
-	return backend.Instance{ExternalID: name, State: "running"}, nil
-}
-
-// Wait polls until the VM's runner process is gone. Teardown is
-// webhook-driven, so Wait is the safety net for crashed runners.
-func (b *Backend) Wait(ctx context.Context, externalID string) (backend.ExitStatus, error) {
-	ticker := time.NewTicker(b.pollEvery)
-	defer ticker.Stop()
-	for {
-		_, exit, err := b.exec(ctx, runnerAliveCommand(externalID))
-		switch {
-		case err == nil && exit == 1:
-			return backend.ExitStatus{Code: 0}, nil // runner exited
-		case err == nil && exit == 0:
-			// still running
-		default:
-			// VM gone or API hiccup: the VM may already be destroyed;
-			// treat a missing VM as exited, retry transient errors.
-			if _, _, rmErr := b.exec(ctx, "ls "+externalID); rmErr == nil {
-				// `ls <name>` says the VM does not exist → runner is gone.
-				return backend.ExitStatus{Code: 0}, nil
-			}
+	if startErr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if cleanupErr := b.Destroy(cleanupCtx, spec.Name); cleanupErr != nil {
+			return backend.Instance{}, fmt.Errorf("runner start failed: %v; cleanup of %s failed: %w", startErr, spec.Name, cleanupErr)
 		}
-		select {
-		case <-ctx.Done():
-			return backend.ExitStatus{}, ctx.Err()
-		case <-ticker.C:
-		}
+		return backend.Instance{}, fmt.Errorf("runner start failed (VM cleaned up): %w", startErr)
 	}
+	return backend.Instance{ExternalID: spec.Name, State: "running"}, nil
 }
-
-// Destroy deletes the VM and its disk (idempotent: a missing VM is fine).
-func (b *Backend) Destroy(ctx context.Context, externalID string) error {
-	_, exit, err := b.exec(ctx, rmCommand(externalID))
-	if err != nil {
-		return err
-	}
-	if exit != 0 {
-		// rm on an unknown VM errors; that is the success case here.
-		return nil
-	}
-	return nil
-}
-
-// List returns tiny-ci-tagged live VMs (orphan sweep, PRD §6).
-func (b *Backend) List(ctx context.Context) ([]backend.Instance, error) {
-	out, exit, err := b.exec(ctx, "ls --json")
-	if err != nil {
-		return nil, err
-	}
-	if exit != 0 {
-		return nil, fmt.Errorf("exe.dev ls exited %d", exit)
-	}
-	vms := parseVMList(out)
-	instances := make([]backend.Instance, 0, len(vms))
-	for _, vm := range vms {
-		if vm.hasTag(Tag) {
-			instances = append(instances, backend.Instance{ExternalID: vm.Name, State: "running"})
-		}
-	}
-	return instances, nil
-}
-
-// ---- tolerant response parsing (shapes pending the spike) ----
 
 type vmRecord struct {
-	Name string   `json:"name"`
-	Tags []string `json:"tags"`
+	Name   string   `json:"vm_name"`
+	Tags   []string `json:"tags"`
+	Status string   `json:"status"`
 }
 
 func (v vmRecord) hasTag(tag string) bool {
@@ -280,66 +249,100 @@ func (v vmRecord) hasTag(tag string) bool {
 	}
 	return false
 }
-
-// parseVMName extracts the VM name from a `new` reply. Handles a bare
-// object, an array, and an NDJSON stream of objects.
-func parseVMName(raw []byte) string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return ""
+func parseVMList(raw []byte) ([]vmRecord, error) {
+	var reply struct {
+		VMs json.RawMessage `json:"vms"`
 	}
-	var direct struct {
-		Name string `json:"name"`
+	if err := json.Unmarshal(raw, &reply); err != nil || len(reply.VMs) == 0 || bytes.Equal(bytes.TrimSpace(reply.VMs), []byte("null")) {
+		return nil, errors.New("exe.dev ls returned an invalid VM list")
 	}
-	if err := json.Unmarshal(trimmed, &direct); err == nil && direct.Name != "" {
-		return direct.Name
+	var vms []vmRecord
+	if err := json.Unmarshal(reply.VMs, &vms); err != nil {
+		return nil, fmt.Errorf("exe.dev ls returned invalid VM records: %w", err)
 	}
-	var many []vmRecord
-	if err := json.Unmarshal(trimmed, &many); err == nil && len(many) > 0 {
-		return many[0].Name
+	for _, vm := range vms {
+		if vm.Name == "" {
+			return nil, errors.New("exe.dev ls returned a VM without vm_name")
+		}
 	}
-	// NDJSON stream (newline- or object-separated): decode objects one by
-	// one and return the first with a name.
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	return vms, nil
+}
+func (b *Backend) allVMs(ctx context.Context) ([]vmRecord, error) {
+	out, _, err := b.exec(ctx, "ls --json")
+	if err != nil {
+		return nil, err
+	}
+	return parseVMList(out)
+}
+func (b *Backend) exists(ctx context.Context, name string) (bool, error) {
+	vms, err := b.allVMs(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, vm := range vms {
+		if vm.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func (b *Backend) Wait(ctx context.Context, externalID string) (backend.ExitStatus, error) {
+	if !validVMName(externalID) {
+		return backend.ExitStatus{}, errors.New("invalid exe.dev VM name")
+	}
+	ticker := time.NewTicker(b.pollEvery)
+	defer ticker.Stop()
 	for {
-		var one struct {
-			Name string `json:"name"`
+		_, exit, err := b.exec(ctx, runnerAliveCommand(externalID))
+		if err == nil && exit == 1 {
+			return backend.ExitStatus{Code: 0}, nil
 		}
-		if err := dec.Decode(&one); err != nil {
-			return ""
+		if err != nil || exit != 0 {
+			exists, lsErr := b.exists(ctx, externalID)
+			if lsErr == nil && !exists {
+				return backend.ExitStatus{Code: 0}, nil
+			}
 		}
-		if one.Name != "" {
-			return one.Name
+		select {
+		case <-ctx.Done():
+			return backend.ExitStatus{}, ctx.Err()
+		case <-ticker.C:
 		}
 	}
 }
-
-// parseVMList extracts VM records from an `ls --json` reply, tolerating
-// object-wrapped arrays, bare arrays and NDJSON.
-func parseVMList(raw []byte) []vmRecord {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+func (b *Backend) Destroy(ctx context.Context, externalID string) error {
+	if !validVMName(externalID) {
+		return errors.New("invalid exe.dev VM name")
+	}
+	_, _, rmErr := b.exec(ctx, rmCommand(externalID))
+	if rmErr == nil {
 		return nil
 	}
-	var direct []vmRecord
-	if err := json.Unmarshal(trimmed, &direct); err == nil {
-		return direct
+	exists, lsErr := b.exists(ctx, externalID)
+	if lsErr != nil {
+		return fmt.Errorf("exe.dev rm failed: %v; cannot confirm absence: %w", rmErr, lsErr)
 	}
-	var wrapped struct {
-		VMs []vmRecord `json:"vms"`
+	if !exists {
+		return nil
 	}
-	if err := json.Unmarshal(trimmed, &wrapped); err == nil && wrapped.VMs != nil {
-		return wrapped.VMs
+	return fmt.Errorf("exe.dev rm failed and VM still exists: %w", rmErr)
+}
+func (b *Backend) List(ctx context.Context) ([]backend.Instance, error) {
+	vms, err := b.allVMs(ctx)
+	if err != nil {
+		return nil, err
 	}
-	var out []vmRecord
-	for _, line := range bytes.Split(trimmed, []byte("\n")) {
-		var one vmRecord
-		if err := json.Unmarshal(bytes.TrimSpace(line), &one); err == nil && one.Name != "" {
-			out = append(out, one)
+	instances := make([]backend.Instance, 0, len(vms))
+	for _, vm := range vms {
+		if vm.hasTag(Tag) {
+			state := vm.Status
+			if state == "" {
+				state = "running"
+			}
+			instances = append(instances, backend.Instance{ExternalID: vm.Name, State: state})
 		}
 	}
-	return out
+	return instances, nil
 }
 
-// Compile-time interface check.
 var _ backend.Backend = (*Backend)(nil)
