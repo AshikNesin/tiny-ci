@@ -795,7 +795,10 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	}
 	instanceID, _ := res.LastInsertId()
 	name := fmt.Sprintf("tci-%d", instanceID)
-
+	// Persist the deterministic external name BEFORE creating the VM: the
+	// orphan sweep matches exe.dev's VM list against instance rows, and an
+	// unnamed in-flight instance would be destroyed mid-provision.
+	_ = q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: name, ID: instanceID})
 	// 2. Mint the one-job runner credential (repo-scoped, PRD §4 step 3).
 	runnerID, jit, err := sc.s.mintJITRunner(ctx, repo.InstallationID, repo.Owner, repo.Name, name, tinyCILabel(job.Profile))
 	if err != nil {
