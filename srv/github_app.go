@@ -157,11 +157,24 @@ func (s *Server) handleV1GithubManifest(w http.ResponseWriter, r *http.Request) 
 			// Exactly the permissions from PRD §10 — nothing on contents,
 			// pull requests, issues, secrets or workflows.
 			"default_permissions": appPermissions,
-			"default_events": []string{
-				"workflow_job", "installation", "installation_repositories", "repository",
-			},
+			// Only events GitHub Apps can subscribe to. installation and
+			// installation_repositories MUST NOT be listed: GitHub rejects
+			// the manifest ("Default events unsupported") because every
+			// app receives them automatically without subscribing
+			// (https://docs.github.com/en/webhooks/webhook-events-and-payloads).
+			// The webhook handler still processes them.
+			"default_events": manifestEvents(),
 		},
 	})
+}
+
+// manifestEvents returns the subscribe-able events tiny-ci needs:
+// workflow_job is the job queue (Actions read), repository covers
+// visibility changes (Metadata read). installation,
+// installation_repositories and friends are delivered to all apps by
+// default and cannot be subscribed to.
+func manifestEvents() []string {
+	return []string{"workflow_job", "repository"}
 }
 
 // githubCallback wraps the two browser redirects back from github.com: no
