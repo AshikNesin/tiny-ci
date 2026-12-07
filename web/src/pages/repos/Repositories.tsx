@@ -6,7 +6,7 @@ import { EmptyState, ErrorState } from "@groot/ui/empty-state";
 import { Input } from "@groot/ui/input";
 import { Label } from "@groot/ui/label";
 import { SkeletonTable } from "@groot/ui/loading-skeleton";
-import { Select, SelectContent, SelectItem, SelectTrigger } from "@groot/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@groot/ui/select";
 import {
   Table,
   TableBody,
@@ -80,11 +80,11 @@ export function Repositories() {
     <PageLayout
       title="Repositories"
       description="Installed repositories and how much tiny-ci trusts them: fork policy, host access, cache writes, limits."
-      maxWidth="6xl"
+      maxWidth="7xl"
     >
       <Card className="overflow-hidden p-0">
         {isLoading ? (
-          <SkeletonTable columns={6} rows={4} />
+          <SkeletonTable columns={7} rows={4} />
         ) : isError ? (
           <ErrorState
             title="Failed to load repositories"
@@ -107,7 +107,6 @@ export function Repositories() {
             <TableHeader>
               <TableRow>
                 <TableHead>Repository</TableHead>
-                <TableHead>Visibility</TableHead>
                 <TableHead>Fork policy</TableHead>
                 <TableHead>On Mac</TableHead>
                 <TableHead>Cache write branches</TableHead>
@@ -166,13 +165,13 @@ function RepoRow({ repo }: { repo: RepoRow }) {
   return (
     <TableRow>
       <TableCell>
-        <div className="flex flex-col">
-          <span className="font-mono text-sm">{repo.fullName}</span>
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-sm">{repo.fullName}</span>
+            <VisibilityBadge visibility={repo.visibility} />
+          </div>
           <Text variant="meta">default branch {repo.defaultBranch || "—"}</Text>
         </div>
-      </TableCell>
-      <TableCell>
-        <VisibilityBadge visibility={repo.visibility} />
       </TableCell>
       <TableCell>
         <Select
@@ -180,10 +179,13 @@ function RepoRow({ repo }: { repo: RepoRow }) {
           onValueChange={(value) => setDraft((d) => ({ ...d, forkPolicy: value as ForkPolicy }))}
         >
           <SelectTrigger
-            className="w-44"
+            className="w-32"
             aria-label={`Fork policy for ${repo.fullName}`}
             title={FORK_POLICIES[draft.forkPolicy].desc}
-          />
+          >
+            {/* The trigger shows the short label; the list explains each. */}
+            <SelectValue>{FORK_POLICIES[draft.forkPolicy].label}</SelectValue>
+          </SelectTrigger>
           <SelectContent>
             {(Object.keys(FORK_POLICIES) as ForkPolicy[]).map((policy) => (
               <SelectItem key={policy} value={policy}>
@@ -209,13 +211,13 @@ function RepoRow({ repo }: { repo: RepoRow }) {
       <TableCell>
         <Input
           aria-label={`Cache write branches for ${repo.fullName}`}
-          placeholder="main, release/*"
+          placeholder={repo.defaultBranch || "default branch"}
           value={draft.cacheWriteBranches}
           onChange={(e) => setDraft((d) => ({ ...d, cacheWriteBranches: e.target.value }))}
-          className="w-40 font-mono"
+          className="w-36 font-mono"
           autoComplete="off"
           spellCheck={false}
-          title="Only jobs on these branches (and not from forks) may write the repo cache. Empty = default branch only."
+          title="Only jobs on these branches (and not from forks) may write the repo cache. Comma-separated names or globs such as release/*. Empty = the default branch only."
         />
       </TableCell>
       <TableCell>
@@ -224,7 +226,7 @@ function RepoRow({ repo }: { repo: RepoRow }) {
           placeholder="any"
           value={draft.allowedProfiles}
           onChange={(e) => setDraft((d) => ({ ...d, allowedProfiles: e.target.value }))}
-          className="w-36 font-mono"
+          className="w-28 font-mono"
           autoComplete="off"
           spellCheck={false}
           title="Restrict which tiny-ci-<profile> labels this repo may use. Empty = any."
@@ -238,7 +240,7 @@ function RepoRow({ repo }: { repo: RepoRow }) {
           placeholder="unlimited"
           value={draft.concurrencyLimit}
           onChange={(e) => setDraft((d) => ({ ...d, concurrencyLimit: e.target.value }))}
-          className="w-24 tabular-nums"
+          className="w-28 tabular-nums"
           title="At most this many VMs for this repository at once. 0 = unlimited."
         />
       </TableCell>

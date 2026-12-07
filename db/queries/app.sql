@@ -18,8 +18,8 @@ SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?;
 -- name: DeleteSession :exec
 DELETE FROM sessions WHERE token_hash = ?;
 
--- name: DeleteAllSessions :exec
-DELETE FROM sessions;
+-- name: DeleteOtherSessions :exec
+DELETE FROM sessions WHERE token_hash != ?;
 
 -- name: DeleteExpiredSessions :exec
 DELETE FROM sessions WHERE expires_at <= ?;

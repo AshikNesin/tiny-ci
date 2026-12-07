@@ -123,9 +123,14 @@ export function RouteDialog({
   const onOpen = (next: boolean) => {
     setOpen(next);
     if (next) {
-      // Reset the backend rows from the rule (or none to pick from scratch).
+      // Reset the backend rows from the rule; a new rule starts with the
+      // first backend so it can be saved straight away.
+      if (!route) {
+        setRows(backends.length ? [{ ...backends[0], slots: 0 }] : []);
+        return;
+      }
       setRows(
-        (route?.backends ?? []).map((rb) => {
+        route.backends.map((rb) => {
           const backend = backends.find((b) => b.id === rb.backendId);
           return backend
             ? { ...backend, slots: rb.slots }
@@ -183,10 +188,10 @@ export function RouteDialog({
                 </>
               }
             >
-              <Input placeholder="ashiknesin/*" autoComplete="off" spellCheck={false} className="font-mono" />
+              <Input placeholder="any repository" autoComplete="off" spellCheck={false} className="font-mono" />
             </FormField>
             <FormField name="matchProfile" label="Profile" hint="Empty matches any profile.">
-              <Input placeholder="large" autoComplete="off" spellCheck={false} className="font-mono" />
+              <Input placeholder="any profile" autoComplete="off" spellCheck={false} className="font-mono" />
             </FormField>
           </div>
           <VisibilitySelect />
@@ -226,7 +231,9 @@ export function RouteDialog({
                         )
                       }
                     >
-                      <SelectTrigger className="flex-1" aria-label={`Backend ${i + 1}`} />
+                      <SelectTrigger className="flex-1" aria-label={`Backend ${i + 1}`}>
+                        <SelectValue placeholder="Choose a backend" />
+                      </SelectTrigger>
                       <SelectContent>
                         {backends.map((b) => (
                           <SelectItem key={b.id} value={String(b.id)}>

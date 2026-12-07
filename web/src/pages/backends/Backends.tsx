@@ -52,7 +52,7 @@ export function Backends() {
       title="Backends"
       description="Where job VMs are booted: exe.dev sandboxes and Mac minis running the agent."
       actions={<AddBackendDialog />}
-      maxWidth="5xl"
+      maxWidth="6xl"
     >
       {isLoading ? (
         <>

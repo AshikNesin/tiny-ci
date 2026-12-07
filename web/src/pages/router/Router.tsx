@@ -50,7 +50,7 @@ export function Router() {
       title="Router"
       description="Ordered rules mapping repositories and profiles to backends. The first match wins; within a rule, backends are tried in order until one has a free slot."
       actions={<RouteDialog backends={backends} />}
-      maxWidth="5xl"
+      maxWidth="6xl"
     >
       <Card className="overflow-hidden p-0">
         {isLoading ? (

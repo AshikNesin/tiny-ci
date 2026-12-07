@@ -125,6 +125,8 @@ export interface Backend {
   spendCapCents: number;
   spendCents: number;
   agents: AgentInfo[];
+  /** exe.dev: whether an API token is stored (never the token itself). */
+  hasToken: boolean;
 }
 
 // ---- profiles ----

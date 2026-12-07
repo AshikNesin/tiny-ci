@@ -47,7 +47,7 @@ func (s *Server) githubBaseURL() (string, error) {
 	base := strings.TrimRight(s.baseURL, "/")
 	u, err := url.Parse(base)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || isLocalhost(u.Host) {
-		return "", fmt.Errorf("set TINY_CI_BASE_URL to this control plane's public https URL before connecting GitHub (it is %q)", s.baseURL)
+		return "", fmt.Errorf("start tiny-ci with -base-url (or TINY_CI_BASE_URL) set to its public https URL before connecting GitHub; it is %q", s.baseURL)
 	}
 	return base, nil
 }

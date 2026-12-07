@@ -122,13 +122,14 @@ func (s *Server) handleV1ChangePassword(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
-	// Every other session ends with the old password; this browser gets a
-	// fresh one.
-	if err := dbgen.New(s.DB).DeleteAllSessions(r.Context()); err != nil {
-		writeErr(w, http.StatusInternalServerError, "db error")
-		return
+	// Every other session ends with the old password. This one stays: a
+	// fresh cookie would race the dashboard's background polls, which
+	// would see a revoked session and sign the user out.
+	current := ""
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		current = hashToken(c.Value)
 	}
-	if err := s.setSession(w, r); err != nil {
+	if err := dbgen.New(s.DB).DeleteOtherSessions(r.Context(), current); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
@@ -156,11 +157,20 @@ type jobRow struct {
 	RunnerName  string     `json:"runnerName"`
 	Conclusion  string     `json:"conclusion"`
 	CacheMode   string     `json:"cacheMode"`
-	CacheHit    *int64     `json:"cacheHit"`
+	CacheHit    *bool      `json:"cacheHit"` // null: no cache mounted yet
 	QueuedAt    *time.Time `json:"queuedAt"`
 	StartedAt   *time.Time `json:"startedAt"`
 	FinishedAt  *time.Time `json:"finishedAt"`
 	HtmlUrl     string     `json:"htmlUrl"`
+}
+
+// intBoolPtr turns a nullable SQLite 0/1 into the wire's boolean | null.
+func intBoolPtr(v *int64) *bool {
+	if v == nil {
+		return nil
+	}
+	b := *v != 0
+	return &b
 }
 
 func (s *Server) jobToRow(j dbgen.Job, backendNames map[int64]string) jobRow {
@@ -174,7 +184,7 @@ func (s *Server) jobToRow(j dbgen.Job, backendNames map[int64]string) jobRow {
 		ID: j.ID, GithubJobID: j.GithubJobID, Repo: j.FullName, RunID: j.RunID,
 		JobName: j.JobName, Profile: j.Profile, State: j.State, Note: j.Note,
 		Backend: backend, RunnerName: j.RunnerName, Conclusion: j.Conclusion,
-		CacheMode: j.CacheMode, CacheHit: j.CacheHit, QueuedAt: j.QueuedAt,
+		CacheMode: j.CacheMode, CacheHit: intBoolPtr(j.CacheHit), QueuedAt: j.QueuedAt,
 		StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, HtmlUrl: j.HtmlUrl,
 	}
 }
@@ -1110,7 +1120,8 @@ func (s *Server) handleV1GithubStatus(w http.ResponseWriter, r *http.Request) {
 		"installUrl": "",
 		"baseUrlOk":  true,
 	}
-	if _, err := s.githubBaseURL(); err != nil {
+	// The demo's fake GitHub never calls back: its URL needs no checking.
+	if _, err := s.githubBaseURL(); err != nil && !s.demo {
 		out["baseUrlOk"] = false
 		out["baseUrlProblem"] = err.Error()
 	}
