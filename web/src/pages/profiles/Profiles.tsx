@@ -29,7 +29,7 @@ export function Profiles() {
       title: `Delete the ${name} profile?`,
       description: (
         <>
-          Workflows using <span className={monoClass}>runs-on: tiny-ci-{name}</span> stop matching
+          Workflows using <span className={monoClass}>runs-on: {name === "default" ? "tiny-ci (or tiny-ci-default)" : `tiny-ci-${name}`}</span> stop matching
           and those jobs stay queued. This cannot be undone.
         </>
       ),
@@ -45,7 +45,7 @@ export function Profiles() {
   return (
     <PageLayout
       title="Profiles"
-      description="Named machine shapes workflows ask for with runs-on: tiny-ci-<name>. The dashboard decides where each one runs."
+      description="Named machine shapes workflows ask for with runs-on: tiny-ci (the default profile) or runs-on: tiny-ci-<name>. The dashboard decides where each one runs."
       actions={<ProfileDialog />}
       maxWidth="6xl"
     >
@@ -109,7 +109,7 @@ function ProfileRow({
       <TableCell>
         <span className="font-mono text-sm">{profile.name}</span>
         <Text variant="meta" className="block">
-          runs-on: tiny-ci-{profile.name}
+          runs-on: {profile.name === "default" ? "tiny-ci (or tiny-ci-default)" : `tiny-ci-${profile.name}`}
         </Text>
       </TableCell>
       <TableCell className="max-w-56">
