@@ -220,27 +220,37 @@ func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instan
 		// created despite a truncated/malformed response: manual reconciliation.
 		return backend.Instance{}, fmt.Errorf("exe.dev creation response did not confirm %s; reconcile before retry", spec.Name)
 	}
-	// 2. the runner, detached. A fresh VM may still be pulling its image or
-	// booting sshd when `new` returns, so retry the start until SSH answers
-	// (exe.dev docs: first boot can trail creation). Each retry first checks
-	// whether a previous attempt already started the runner.
+	// 2. the runner, detached. `new` returns before the VM materializes
+	// (first boot can lag creation while the image settles), so poll
+	// existence first, then start the runner and retry until SSH answers.
 	started := false
 	var startErr error
-	deadline := time.Now().Add(2 * time.Minute)
+	deadline := time.Now().Add(150 * time.Second)
+	exists := func() bool {
+		_, lsExit, lsErr := b.exec(ctx, "ls "+spec.Name)
+		return lsErr == nil && lsExit == 0
+	}
 	for attempt := 0; !started && time.Now().Before(deadline); attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
 				startErr = ctx.Err()
-			case <-time.After(10 * time.Second):
+			case <-time.After(12 * time.Second):
 			}
 			if startErr != nil {
 				break
+			}
+			if !exists() {
+				continue // VM not materialized yet
 			}
 			if _, aliveExit, aliveErr := b.exec(ctx, runnerAliveCommand(spec.Name)); aliveErr == nil && aliveExit == 0 {
 				started = true
 				break
 			}
+		}
+		if !exists() {
+			startErr = errors.New("VM not materialized yet")
+			continue
 		}
 		_, exit, err := b.exec(ctx, startRunnerCommand(spec.Name, spec.JITConfig))
 		if err == nil && exit == 0 {
