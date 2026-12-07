@@ -145,8 +145,8 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (sql.R
 
 const createBackend = `-- name: CreateBackend :execresult
 
-INSERT INTO backends (kind, name, slots, arch, spend_cap_cents, sealed_token)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO backends (kind, name, slots, arch, spend_cap_cents, sealed_token, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 `
 
 type CreateBackendParams struct {

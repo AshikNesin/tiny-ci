@@ -158,7 +158,7 @@ func (b *Backend) exec(ctx context.Context, command string) ([]byte, int, error)
 
 func newVMCommand(name string, cpu, memoryMB, diskGB int, image string) string {
 	var sb strings.Builder
-	sb.WriteString("new --standalone")
+	sb.WriteString("new")
 	fmt.Fprintf(&sb, " --name=%s --tag=%s", name, Tag)
 	if cpu > 0 {
 		fmt.Fprintf(&sb, " --cpu=%d", cpu)
@@ -181,6 +181,21 @@ func startRunnerCommand(vmName, jitConfig string) string {
 func runnerAliveCommand(vmName string) string { return fmt.Sprintf("ssh %s pgrep -f run.sh", vmName) }
 func rmCommand(vmName string) string          { return "rm " + vmName }
 
+// cpVMCommand copies a warm base VM for one job (exe.dev's CI recipe: the
+// copy inherits the runner install and caches already on the base).
+func cpVMCommand(base, name string, cpu, memoryMB int) string {
+	var sb strings.Builder
+	sb.WriteString("cp " + base + " " + name)
+	if cpu > 0 {
+		fmt.Fprintf(&sb, " --cpu=%d", cpu)
+	}
+	if memoryMB > 0 {
+		fmt.Fprintf(&sb, " --memory=%dMB", memoryMB)
+	}
+	sb.WriteString(" --tag=" + Tag)
+	return sb.String()
+}
+
 var vmNameRE = regexp.MustCompile(`^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?$`)
 var imageRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@+\-]*$`)
 var jitRE = regexp.MustCompile(`^[a-zA-Z0-9_+/=-]+$`)
@@ -199,7 +214,8 @@ func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instan
 	if !validVMName(spec.Name) {
 		return backend.Instance{}, errors.New("invalid exe.dev VM name")
 	}
-	if spec.Image != "" && !imageRE.MatchString(spec.Image) {
+	isWarmBase := strings.HasPrefix(spec.Image, "vm:")
+	if spec.Image != "" && !isWarmBase && !imageRE.MatchString(spec.Image) {
 		return backend.Instance{}, errors.New("invalid exe.dev image")
 	}
 	if !jitRE.MatchString(spec.JITConfig) {
@@ -208,7 +224,13 @@ func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instan
 	if spec.CPU < 0 || spec.MemoryMB < 0 || spec.DiskGB < 0 {
 		return backend.Instance{}, errors.New("invalid VM resources")
 	}
-	out, _, err := b.exec(ctx, newVMCommand(spec.Name, spec.CPU, spec.MemoryMB, spec.DiskGB, spec.Image))
+	// vm:<base-vm> copies a warm base VM (exe.dev's recommended CI shape):
+	// no registry pull at job time, boot in about a second.
+	createCmd := newVMCommand(spec.Name, spec.CPU, spec.MemoryMB, spec.DiskGB, spec.Image)
+	if isWarmBase {
+		createCmd = cpVMCommand(strings.TrimPrefix(spec.Image, "vm:"), spec.Name, spec.CPU, spec.MemoryMB)
+	}
+	out, _, err := b.exec(ctx, createCmd)
 	if err != nil {
 		return backend.Instance{}, fmt.Errorf("exe.dev creation failed or is indeterminate; reconcile %s before retry: %w", spec.Name, err)
 	}
@@ -220,9 +242,52 @@ func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instan
 		// created despite a truncated/malformed response: manual reconciliation.
 		return backend.Instance{}, fmt.Errorf("exe.dev creation response did not confirm %s; reconcile before retry", spec.Name)
 	}
-	_, exit, startErr := b.exec(ctx, startRunnerCommand(spec.Name, spec.JITConfig))
-	if startErr == nil && exit != 0 {
-		startErr = fmt.Errorf("runner start exited %d", exit)
+	// 2. the runner, detached. `new` returns before the VM materializes
+	// (first boot can lag creation while the image settles), so poll
+	// existence first, then start the runner and retry until SSH answers.
+	started := false
+	var startErr error
+	deadline := time.Now().Add(150 * time.Second)
+	exists := func() bool {
+		_, lsExit, lsErr := b.exec(ctx, "ls "+spec.Name)
+		return lsErr == nil && lsExit == 0
+	}
+	for attempt := 0; !started && time.Now().Before(deadline); attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				startErr = ctx.Err()
+			case <-time.After(12 * time.Second):
+			}
+			if startErr != nil {
+				break
+			}
+			if !exists() {
+				continue // VM not materialized yet
+			}
+			if _, aliveExit, aliveErr := b.exec(ctx, runnerAliveCommand(spec.Name)); aliveErr == nil && aliveExit == 0 {
+				started = true
+				break
+			}
+		}
+		if !exists() {
+			startErr = errors.New("VM not materialized yet")
+			continue
+		}
+		_, exit, err := b.exec(ctx, startRunnerCommand(spec.Name, spec.JITConfig))
+		if err == nil && exit == 0 {
+			started = true
+			startErr = nil
+			break
+		}
+		if err != nil {
+			startErr = err
+		} else {
+			startErr = fmt.Errorf("runner start exited %d", exit)
+		}
+	}
+	if !started && startErr == nil {
+		startErr = errors.New("runner did not start within the wait window")
 	}
 	if startErr != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
