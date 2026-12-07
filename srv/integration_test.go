@@ -248,7 +248,7 @@ func (e *testEnv) seedFakeBackend(name string, slots int, opt fake.Options) int6
 	if opt.Slots == 0 {
 		opt.Slots = slots
 	}
-	e.Server.scheduler.backends[id] = fake.New(opt) // injected before reload sees it
+	e.Server.scheduler.backends.pin(id, fake.New(opt)) // injected before reload sees it
 	return id
 }
 
@@ -719,7 +719,7 @@ func TestProvisionFailureHealth(t *testing.T) {
 	// is cleared to simulate its expiry (the routing gate is tested, not
 	// the clock).
 	env.scheduler.mu.Lock()
-	env.scheduler.backends[beID] = fake.New(fake.Options{RunSeconds: 1, Slots: 4})
+	env.scheduler.backends.pin(beID, fake.New(fake.Options{RunSeconds: 1, Slots: 4}))
 	delete(env.scheduler.cooldownUntil, beID)
 	env.scheduler.mu.Unlock()
 	env.pollJob(9001, "runner_online")
@@ -733,4 +733,30 @@ func TestProvisionFailureHealth(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatal("backend health never recovered after a successful provision")
+}
+
+// A busy first backend holds the job for the rule's overflow wait, then it
+// overflows (PRD §5) — waiting_since must be stamped for this to elapse.
+func TestOverflowWaitElapses(t *testing.T) {
+	env := newTestEnv(t)
+	repo := env.seedRepo("acme/busy", "private", "", "main")
+	env.seedProfile("default", "either")
+	first := env.seedFakeBackend("first", 1, fake.Options{RunSeconds: 600})
+	second := env.seedFakeBackend("second", 4, fake.Options{RunSeconds: 600})
+	env.seedRoute("", "private", "", []int64{first, second}, 3)
+	env.gh.addRun(8201, runContext{Event: "push", HeadBranch: "main", TargetFullName: "acme/busy"})
+	env.gh.addRun(8202, runContext{Event: "push", HeadBranch: "main", TargetFullName: "acme/busy"})
+
+	env.sendJob("queued", 9201, repo, []string{"tiny-ci"}, nil)
+	if j := env.pollJob(9201, "runner_online"); j.BackendID == nil || *j.BackendID != first {
+		t.Fatalf("first job on the first backend: %+v", j.BackendID)
+	}
+	env.sendJob("queued", 9202, repo, []string{"tiny-ci"}, nil)
+	waiting := env.pollJob(9202, "waiting")
+	if waiting.WaitingSince == nil || !strings.Contains(waiting.Note, "overflow") {
+		t.Fatalf("expected an overflow wait with waiting_since set: %q %v", waiting.Note, waiting.WaitingSince)
+	}
+	if j := env.pollJob(9202, "runner_online"); j.BackendID == nil || *j.BackendID != second {
+		t.Fatalf("after the wait the job overflows to the second backend: %+v", j.BackendID)
+	}
 }

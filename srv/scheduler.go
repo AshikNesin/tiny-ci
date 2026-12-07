@@ -17,9 +17,6 @@ import (
 	"time"
 
 	"github.com/ashiknesin/tiny-ci/backend"
-	"github.com/ashiknesin/tiny-ci/backend/exedev"
-	"github.com/ashiknesin/tiny-ci/backend/fake"
-	"github.com/ashiknesin/tiny-ci/backend/remote"
 
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
 )
@@ -29,7 +26,7 @@ const (
 	slowTick    = 30 * time.Second
 	syncTick    = 5 * time.Minute
 	runnerIdle  = 10 * time.Minute // runner_online without in_progress (PRD §6)
-	provisionTO = 3 * time.Minute  // stuck mid-provision after a crash
+	provisionTO = 3 * time.Minute  // stuck mid-provision after a restart (never while provisioning)
 	healthFlunk = 3                // failures before a backend is skipped
 )
 
@@ -40,11 +37,10 @@ type scheduler struct {
 	events chan hubEvent
 
 	mu            sync.Mutex
-	backends      map[int64]backend.Backend
+	backends      *backendRegistry
 	provisioning  map[int64]bool
 	tearing       map[int64]bool
-	lastAttempt   map[int64]time.Time
-	runCtxTries   map[int64]int
+	retry         map[int64]*jobRetry // placement retry state (placement.go)
 	cooldownUntil map[int64]time.Time
 
 	ctx    context.Context
@@ -58,12 +54,11 @@ func newScheduler(s *Server, hub *agentHub) *scheduler {
 		hub:      hub,
 		wake:     make(chan struct{}, 64),
 		events:   make(chan hubEvent, 64),
-		backends: map[int64]backend.Backend{},
+		backends: newBackendRegistry(s.productionBackends),
 
 		provisioning:  map[int64]bool{},
 		tearing:       map[int64]bool{},
-		lastAttempt:   map[int64]time.Time{},
-		runCtxTries:   map[int64]int{},
+		retry:         map[int64]*jobRetry{},
 		cooldownUntil: map[int64]time.Time{},
 	}
 }
@@ -122,50 +117,21 @@ func (sc *scheduler) wakeNow() {
 
 // ---- backend construction ----
 
-// reloadBackends (re)builds the Backend instances from the rows. Called on
-// start, whenever the dashboard changes a backend, and in tests.
+// reloadBackends syncs the live backends with the table (backends.go).
+// Called on start, whenever the dashboard changes a backend, and on each
+// placement pass.
 func (sc *scheduler) reloadBackends() error {
 	rows, err := dbgen.New(sc.s.DB).ListBackends(context.Background())
 	if err != nil {
 		return err
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	for _, row := range rows {
-		if _, ok := sc.backends[row.ID]; ok {
-			continue // keep live state (fake VMs, remote waiters)
-		}
-		switch row.Kind {
-		case "exedev":
-			if sc.s.demo {
-				// Demo mode: a per-job timer stands in for the real VMs.
-				sc.backends[row.ID] = fake.New(fake.Options{RunSeconds: 9, Slots: int(row.Slots)})
-				continue
-			}
-			token := ""
-			if row.SealedToken != nil && *row.SealedToken != "" {
-				raw, err := decryptSecret(*row.SealedToken)
-				if err != nil {
-					slog.Error("scheduler: exedev token unreadable", "backend", row.Name, "error", err)
-					continue
-				}
-				token = string(raw)
-			}
-			sc.backends[row.ID] = exedev.New(exedev.Options{
-				Token: token, BaseURL: sc.s.exedevBase, HTTP: sc.s.exedevHTTP,
-			})
-		case "agent":
-			sc.backends[row.ID] = remote.New(sc.hub, row.ID)
-		}
+	for _, err := range sc.backends.sync(rows) {
+		slog.Error("scheduler: backend unavailable", "error", err)
 	}
 	return nil
 }
 
-func (sc *scheduler) backendFor(id int64) backend.Backend {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	return sc.backends[id]
-}
+func (sc *scheduler) backendFor(id int64) backend.Backend { return sc.backends.get(id) }
 
 // ---- webhook-driven transitions ----
 
@@ -207,13 +173,16 @@ func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) {
 		slog.Error("scheduler: insert job", "error", err)
 		return
 	}
-	jobID, _ := res.LastInsertId()
-	_ = q.InsertJobEvent(ctx, dbgen.InsertJobEventParams{JobID: jobID, State: "queued", Note: "workflow_job queued"})
+	// An upsert: a repeated queued event must not log a second "queued"
+	// (and LastInsertId is stale after the UPDATE branch).
+	if n, _ := res.RowsAffected(); n > 0 {
+		if job, err := q.GetJobByGithubID(ctx, ev.WorkflowJob.ID); err == nil && job.State == "queued" && job.Event == "" {
+			_ = q.InsertJobEvent(ctx, dbgen.InsertJobEventParams{JobID: job.ID, State: "queued", Note: "workflow_job queued"})
+		}
+	}
+	// The placement pass fetches the run context (event / fork / branch):
+	// the trust decisions need it, and nothing a job reports does (PRD §7).
 	sc.wakeNow()
-
-	// Fetch the run context (event / fork / branch) in the background: the
-	// trust decisions need it, and nothing a job reports does (PRD §7).
-	go sc.fetchRunContext(jobID, ev)
 }
 
 // profileFromLabels maps runs-on labels to a profile: `tiny-ci` is the
@@ -232,33 +201,39 @@ func profileFromLabels(labels []string) (string, bool) {
 }
 
 // fetchRunContext fills the job's event/fork/branch fields from the
-// workflow run (fails safe: unknown stays untrusted).
-func (sc *scheduler) fetchRunContext(jobID int64, ev workflowJobEvent) {
+// workflow run. place() starts it (and retries it with backoff); after
+// runCtxMaxTries failures the job proceeds as untrusted: event "unknown",
+// no branch, so it never writes the cache (fails safe).
+func (sc *scheduler) fetchRunContext(job dbgen.Job) {
 	q := dbgen.New(sc.s.DB)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(sc.ctx, 30*time.Second)
 	defer cancel()
+	defer sc.wakeNow()
 
-	job, err := q.GetJob(ctx, jobID)
-	if err != nil {
-		return
-	}
+	var rc runContext
 	repo, err := q.GetRepo(ctx, job.RepoID)
-	if err != nil {
-		return
+	if err == nil {
+		rc, err = sc.s.getRunContext(ctx, repo.InstallationID, repo.Owner, repo.Name, job.RunID)
 	}
-	rc, err := sc.s.getRunContext(ctx, repo.InstallationID, repo.Owner, repo.Name, job.RunID)
+	sc.mu.Lock()
+	r := sc.retry[job.ID]
+	if r == nil {
+		r = &jobRetry{}
+		sc.retry[job.ID] = r
+	}
+	r.RunCtxFetching = false
 	if err != nil {
-		sc.mu.Lock()
-		sc.runCtxTries[jobID]++
-		tries := sc.runCtxTries[jobID]
-		sc.mu.Unlock()
-		if tries < 5 {
-			slog.Warn("scheduler: could not fetch run context; will retry", "job", jobID, "error", err)
-			sc.wakeNow()
+		r.RunCtxTries++
+	}
+	tries := r.RunCtxTries
+	sc.mu.Unlock()
+	if err != nil {
+		if tries < runCtxMaxTries {
+			slog.Warn("scheduler: could not fetch run context; will retry", "job", job.ID, "error", err)
 			return
 		}
-		slog.Error("scheduler: giving up on run context; job stays untrusted", "job", jobID, "error", err)
-		rc = runContext{Event: "unknown", HeadBranch: ev.WorkflowJob.HeadBranch, TargetFullName: job.FullName}
+		slog.Error("scheduler: giving up on run context; job stays untrusted", "job", job.ID, "error", err)
+		rc = runContext{Event: "unknown", TargetFullName: job.FullName}
 	}
 	fork := ""
 	if rc.Event == "pull_request" && rc.HeadRepo != "" && rc.HeadRepo != rc.TargetFullName {
@@ -269,7 +244,6 @@ func (sc *scheduler) fetchRunContext(jobID int64, ev workflowJobEvent) {
 	}); err != nil {
 		slog.Error("scheduler: save run context", "error", err)
 	}
-	sc.wakeNow()
 }
 
 // jobInProgress is workflow_job: in_progress — GitHub tells us which
@@ -445,185 +419,102 @@ func (sc *scheduler) teardown(jobID int64, reason string) {
 
 // ---- placement ----
 
-// place routes queued/waiting jobs (PRD §5): first matching rule, ordered
-// backends, overflow waits, per-repo policy checks.
+// place runs one placement pass (placement.go): each queued or waiting
+// job gets a decision, routed jobs reserve their slot before the next job
+// is decided, and provisioning starts in the background.
 func (sc *scheduler) place() {
 	ctx := sc.ctx
 	q := dbgen.New(sc.s.DB)
-	// Pick up backends rows that appeared since the last tick (the API
+	// Pick up backends rows that changed since the last tick (the API
 	// reloads on change; this covers everything else, including tests).
 	_ = sc.reloadBackends()
 	jobs, err := q.ListJobsByState(ctx, []string{"queued", "waiting"})
-	if err != nil || len(jobs) == 0 {
-		return
-	}
-	routes := sc.loadRoutes(ctx)
-	backends := sc.loadBackendSnapshots(ctx)
-	active, err := q.ListJobsByState(ctx, []string{"waiting", "routed", "provisioning", "runner_online", "running"})
 	if err != nil {
 		return
 	}
-	// usage: per backend live jobs and per rule+backend live jobs.
-	backendUsage := map[int64]int{}
-	ruleUsage := map[int64]map[int64]int{}
-	for _, j := range active {
-		if j.BackendID != nil {
-			backendUsage[*j.BackendID]++
-			if j.RouteID != nil {
-				if ruleUsage[*j.RouteID] == nil {
-					ruleUsage[*j.RouteID] = map[int64]int{}
-				}
-				ruleUsage[*j.RouteID][*j.BackendID]++
-			}
-		}
+	sc.pruneRetry(jobs)
+	if len(jobs) == 0 {
+		return
 	}
-	instances, _ := q.ListInstances(ctx)
-	for _, inst := range instances {
-		backendUsage[inst.BackendID]++
+	pass, err := sc.loadPlacementPass(ctx, q)
+	if err != nil {
+		return
 	}
-	profiles := map[string]dbgen.Profile{}
-	if rows, err := q.ListProfiles(ctx); err == nil {
-		for _, p := range rows {
-			profiles[p.Name] = p
-		}
-	}
-	repos := map[int64]dbgen.Repo{}
-	if rows, err := q.ListRepos(ctx); err == nil {
-		for _, r := range rows {
-			repos[r.ID] = r
-		}
-	}
-
-	now := time.Now()
 	for _, job := range jobs {
 		sc.mu.Lock()
 		busy := sc.provisioning[job.ID]
+		rt := sc.retryFor(job.ID)
 		sc.mu.Unlock()
 		if busy {
 			continue
 		}
-		sc.placeOne(ctx, q, job, routes, backends, backendUsage, ruleUsage, profiles, repos, now)
+		a := pass.decide(job, rt)
+		switch a.Kind {
+		case actFetchRunCtx:
+			sc.mu.Lock()
+			r := sc.retry[job.ID]
+			if r == nil {
+				r = &jobRetry{}
+				sc.retry[job.ID] = r
+			}
+			r.RunCtxFetching, r.RunCtxLastTry = true, pass.now
+			sc.mu.Unlock()
+			go sc.fetchRunContext(job)
+			sc.setJobNote(ctx, q, job, a.State, a.Note)
+		case actRoute:
+			pass.reserve(job, a.BackendID, a.RuleID)
+			routeID := a.RuleID
+			_ = q.SetJobRoute(ctx, dbgen.SetJobRouteParams{BackendID: &a.BackendID, RouteID: &routeID, ID: job.ID})
+			_ = q.InsertJobEvent(ctx, dbgen.InsertJobEventParams{JobID: job.ID, State: "routed", Note: pass.backendName(a.BackendID)})
+			profile, repo := pass.profiles[job.Profile], pass.repos[job.RepoID]
+			sc.mu.Lock()
+			sc.provisioning[job.ID] = true // claimed before the goroutine runs
+			sc.mu.Unlock()
+			go sc.provision(job, a.BackendID, profile, repo)
+		default:
+			sc.setJobNote(ctx, q, job, a.State, a.Note)
+		}
 	}
 }
 
-func (sc *scheduler) placeOne(
-	ctx context.Context, q *dbgen.Queries, job dbgen.Job,
-	routes []routeRule, snapshots map[int64]backendSnapshot,
-	backendUsage map[int64]int, ruleUsage map[int64]map[int64]int,
-	profiles map[string]dbgen.Profile, repos map[int64]dbgen.Repo,
-	now time.Time,
-) {
-	// Run context (event/fork) is a precondition: the fork policy needs it.
-	if job.Event == "" {
-		tries := sc.runCtxTries[job.ID]
-		if tries >= 5 {
-			sc.setJobNote(ctx, q, job, "failed", "could not read the workflow run from GitHub")
-		} else {
-			sc.setJobNote(ctx, q, job, "queued", "waiting for workflow run details")
+// retryFor returns a copy of a job's retry state; callers hold mu.
+func (sc *scheduler) retryFor(jobID int64) jobRetry {
+	if r := sc.retry[jobID]; r != nil {
+		return *r
+	}
+	return jobRetry{}
+}
+
+// pruneRetry forgets retry state for jobs that left placement.
+func (sc *scheduler) pruneRetry(placeable []dbgen.Job) {
+	keep := make(map[int64]bool, len(placeable))
+	for _, j := range placeable {
+		keep[j.ID] = true
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	for id := range sc.retry {
+		if !keep[id] && !sc.provisioning[id] {
+			delete(sc.retry, id)
 		}
-		return
-	}
-
-	repo, ok := repos[job.RepoID]
-	if !ok {
-		sc.setJobNote(ctx, q, job, "failed", "repository is no longer installed")
-		return
-	}
-
-	// Fork PR policy (PRD §7): refuse creates no VM.
-	if repo.ForkPolicy == "refuse" && job.ForkFullName != "" {
-		_ = q.SetJobState(ctx, dbgen.SetJobStateParams{State: "refused", Note: "refused: fork PR (" + job.ForkFullName + ")", ID: job.ID})
-		_ = q.InsertJobEvent(ctx, dbgen.InsertJobEventParams{JobID: job.ID, State: "refused", Note: "fork PR policy"})
-		return
-	}
-
-	profile, ok := profiles[job.Profile]
-	if !ok {
-		sc.setJobNote(ctx, q, job, "failed", "profile "+job.Profile+" is not defined — add it on the Profiles page")
-		return
-	}
-	// Repo-allowed profiles: a fork cannot escalate by editing the label.
-	if allowed := strings.TrimSpace(repo.AllowedProfiles); allowed != "" && allowed != "[]" {
-		var list []string
-		_ = json.Unmarshal([]byte(allowed), &list)
-		found := false
-		for _, p := range list {
-			if p == job.Profile {
-				found = true
-			}
-		}
-		if !found {
-			sc.setJobNote(ctx, q, job, "refused", "profile "+job.Profile+" is not allowed for this repository")
-			return
-		}
-	}
-
-	// Per-repo concurrency cap (PRD §7: burn/spend control).
-	if repo.ConcurrencyLimit > 0 {
-		if n, err := q.CountActiveJobsByRepo(ctx, job.RepoID); err == nil && n >= repo.ConcurrencyLimit {
-			sc.setJobNote(ctx, q, job, "waiting", fmt.Sprintf("repo concurrency limit reached (%d running)", repo.ConcurrencyLimit))
-			return
-		}
-	}
-
-	// Backoff after a provision failure: hold placement until it elapses.
-	if job.Attempts > 0 {
-		sc.mu.Lock()
-		last := sc.lastAttempt[job.ID]
-		sc.mu.Unlock()
-		backoff := min(time.Duration(job.Attempts+1)*2*time.Second, 60*time.Second)
-		if wait := backoff - time.Since(last); wait > 0 {
-			// Keep the failure reason visible, append the retry timing.
-			sc.setJobNote(ctx, q, job, "waiting", job.Note+fmt.Sprintf("; retrying in %s", wait.Round(time.Second)))
-			return
-		}
-	}
-
-	waitingSince := time.Now()
-	if job.WaitingSince != nil {
-		waitingSince = *job.WaitingSince
-	}
-	decision := route(routeInput{
-		Job: jobForRoute{
-			RepoFullName: job.FullName, Visibility: repo.Visibility,
-			Profile: job.Profile, ProfileArch: profile.Arch,
-			RepoAllowedOnHost: repo.AllowHost != 0,
-			SandboxedFork:     job.ForkFullName != "" && repo.ForkPolicy == "sandbox",
-		},
-		Rules:        routes,
-		Backends:     snapshots,
-		RuleUsage:    ruleUsage,
-		Now:          now,
-		WaitingSince: waitingSince,
-	})
-	switch {
-	case decision.Chosen:
-		routeID := decision.RuleID
-		_ = q.SetJobRoute(ctx, dbgen.SetJobRouteParams{BackendID: &decision.BackendID, RouteID: &routeID, ID: job.ID})
-		_ = q.InsertJobEvent(ctx, dbgen.InsertJobEventParams{JobID: job.ID, State: "routed", Note: backendName(snapshots, decision.BackendID)})
-		go sc.provision(job, decision.BackendID, profile, repo)
-	default:
-		sc.setJobNote(ctx, q, job, "waiting", decision.Reason)
 	}
 }
 
 // setJobNote updates state+note when they actually changed (avoids
-// updated_at churn on every tick).
+// updated_at churn on every tick). Entering "waiting" stamps
+// waiting_since once, which the router's overflow wait counts from.
 func (sc *scheduler) setJobNote(ctx context.Context, q *dbgen.Queries, job dbgen.Job, state, note string) {
 	if job.State == state && job.Note == note {
 		return
 	}
-	_ = q.SetJobState(ctx, dbgen.SetJobStateParams{State: state, Note: note, ID: job.ID})
+	if state == "waiting" {
+		_ = q.SetJobWaiting(ctx, dbgen.SetJobWaitingParams{Note: note, WaitingSince: timePtrNow(), ID: job.ID})
+	} else {
+		_ = q.SetJobState(ctx, dbgen.SetJobStateParams{State: state, Note: note, ID: job.ID})
+	}
 	if job.State != state {
 		_ = q.InsertJobEvent(ctx, dbgen.InsertJobEventParams{JobID: job.ID, State: state, Note: note})
 	}
-}
-
-func backendName(snapshots map[int64]backendSnapshot, id int64) string {
-	if b, ok := snapshots[id]; ok {
-		return b.Name
-	}
-	return fmt.Sprintf("backend %d", id)
 }
 
 // loadRoutes reads the ordered rules.
@@ -643,17 +534,13 @@ func (sc *scheduler) loadRoutes(ctx context.Context) []routeRule {
 	return out
 }
 
-// loadBackendSnapshots merges the backends table, the hub's agent state
-// and the cooldown bookkeeping into the router's view.
-func (sc *scheduler) loadBackendSnapshots(ctx context.Context) map[int64]backendSnapshot {
+// loadBackendSnapshots merges the backends table, the hub's agent state,
+// the cooldown bookkeeping and each backend's occupied slots into the
+// router's view.
+func (sc *scheduler) loadBackendSnapshots(ctx context.Context, occupied map[int64]int) map[int64]backendSnapshot {
 	rows, err := dbgen.New(sc.s.DB).ListBackends(ctx)
 	if err != nil {
 		return map[int64]backendSnapshot{}
-	}
-	instances, _ := dbgen.New(sc.s.DB).ListInstances(ctx)
-	live := map[int64]int{}
-	for _, inst := range instances {
-		live[inst.BackendID]++
 	}
 	sc.mu.Lock()
 	cooldowns := make(map[int64]time.Time, len(sc.cooldownUntil))
@@ -689,7 +576,7 @@ func (sc *scheduler) loadBackendSnapshots(ctx context.Context) map[int64]backend
 			ID: row.ID, Name: row.Name, Kind: row.Kind, Arch: row.Arch,
 			Enabled:   row.Enabled != 0,
 			Unhealthy: unhealthy,
-			FreeSlots: slots - live[row.ID],
+			FreeSlots: slots - occupied[row.ID],
 			PublicOK:  row.Kind != "agent",
 			SpendOK:   spendOK,
 		}
@@ -699,14 +586,9 @@ func (sc *scheduler) loadBackendSnapshots(ctx context.Context) map[int64]backend
 
 // ---- provisioning (PRD §4 steps 3–4) ----
 
+// provision runs a routed job's VM up. The caller (place) has already
+// claimed sc.provisioning[job.ID]; it is released here.
 func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Profile, repo dbgen.Repo) {
-	sc.mu.Lock()
-	if sc.provisioning[job.ID] {
-		sc.mu.Unlock()
-		return
-	}
-	sc.provisioning[job.ID] = true
-	sc.mu.Unlock()
 	defer func() {
 		sc.mu.Lock()
 		delete(sc.provisioning, job.ID)
@@ -719,19 +601,6 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	if err != nil {
 		sc.provisionFailed(job.ID, backendID, "backend disappeared")
 		return
-	}
-
-	// Backoff between attempts (2s, 4s, 8s… capped at 60s).
-	sc.mu.Lock()
-	last := sc.lastAttempt[job.ID]
-	sc.lastAttempt[job.ID] = time.Now()
-	sc.mu.Unlock()
-	if !last.IsZero() && job.Attempts > 0 {
-		backoff := min(time.Duration(job.Attempts+1)*2*time.Second, 60*time.Second)
-		if time.Since(last) < backoff {
-			sc.wakeNow()
-			return
-		}
 	}
 
 	be := sc.backendFor(backendID)
@@ -751,6 +620,9 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	}
 	instanceID, _ := res.LastInsertId()
 	name := fmt.Sprintf("tci-%d", instanceID)
+	// Known before the VM exists, so the orphan sweep never mistakes a
+	// VM that is still booting for one the database does not know.
+	_ = q.SetInstanceExternalID(ctx, dbgen.SetInstanceExternalIDParams{ExternalID: name, ID: instanceID})
 
 	// 2. Mint the one-job runner credential (repo-scoped, PRD §4 step 3).
 	runnerID, jit, err := sc.s.mintJITRunner(ctx, repo.InstallationID, repo.Owner, repo.Name, name, tinyCILabel(job.Profile))
@@ -770,17 +642,32 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	inst, err := be.Create(ctx, spec)
 	if err != nil {
 		_ = q.MarkInstanceDestroyed(ctx, dbgen.MarkInstanceDestroyedParams{DestroyedAt: timePtrNow(), ID: instanceID})
+		sc.dropRunnerRecord(repo, runnerID)
 		sc.provisionFailed(job.ID, backendID, "create VM: "+err.Error())
 		return
 	}
 
-	// 4. Record: runner_online, waiting for GitHub's in_progress.
+	// 4. Record: runner_online, waiting for GitHub's in_progress — unless
+	// the job or instance moved on while the VM booted (job completed or
+	// cancelled, instance reaped): then this VM has no job, destroy it.
 	now := time.Now()
-	_ = q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: inst.ExternalID, ID: instanceID})
-	_ = q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
-		InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID,
-		ProvisionedAt: &now, ID: job.ID,
-	})
+	instOK, _ := q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: inst.ExternalID, ID: instanceID})
+	jobOK := int64(0)
+	if instOK > 0 {
+		jobOK, _ = q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
+			InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID,
+			ProvisionedAt: &now, ID: job.ID,
+		})
+	}
+	if instOK == 0 || jobOK == 0 {
+		dctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		_ = be.Destroy(dctx, inst.ExternalID)
+		cancel()
+		_ = q.MarkInstanceDestroyed(context.Background(), dbgen.MarkInstanceDestroyedParams{DestroyedAt: timePtrNow(), ID: instanceID})
+		sc.dropRunnerRecord(repo, runnerID)
+		_ = q.InsertJobEvent(context.Background(), dbgen.InsertJobEventParams{JobID: job.ID, State: "reaped", Note: "VM came up after the job moved on; destroyed"})
+		return
+	}
 	_ = q.InsertJobEvent(ctx, dbgen.InsertJobEventParams{JobID: job.ID, State: "runner_online", Note: backendRow.Name + " · " + inst.ExternalID})
 	sc.clearBackendFailure(backendID)
 	sc.wakeNow()
@@ -788,6 +675,19 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	// 5. Watch for the runner exiting (crash safety net; teardown is
 	// normally webhook-driven).
 	go sc.awaitExit(job.ID, instanceID, inst.ExternalID, backendID)
+}
+
+// dropRunnerRecord deletes a JIT runner registration whose VM never ran
+// (best effort; GitHub also expires unused JIT runners).
+func (sc *scheduler) dropRunnerRecord(repo dbgen.Repo, runnerID int64) {
+	if runnerID == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := sc.s.deleteRunnerRecord(ctx, repo.InstallationID, repo.Owner, repo.Name, runnerID); err != nil {
+		slog.Warn("scheduler: could not delete unused runner record", "runner", runnerID, "error", err)
+	}
 }
 
 // awaitExit waits for the runner process to end and, if GitHub has not
@@ -858,7 +758,13 @@ func (sc *scheduler) provisionFailed(jobID, backendID int64, msg string) {
 		sc.mu.Unlock()
 	}
 	_ = q.SetJobAttempts(ctx, dbgen.SetJobAttemptsParams{Attempts: job.Attempts + 1, ID: job.ID})
-	note := "provision failed on " + backendName(nil, backendID) + ": " + msg
+	sc.mu.Lock()
+	if sc.retry[jobID] == nil {
+		sc.retry[jobID] = &jobRetry{}
+	}
+	sc.retry[jobID].LastAttempt = time.Now()
+	sc.mu.Unlock()
+	note := fmt.Sprintf("provision failed on backend %d: %s", backendID, msg)
 	if row.Name != "" {
 		note = "provision failed on " + row.Name + ": " + msg
 	}
@@ -880,6 +786,18 @@ func tinyCILabel(profile string) string {
 		return "tiny-ci"
 	}
 	return "tiny-ci-" + profile
+}
+
+// provisioningNow: is a provision goroutine in this process working on
+// the job? (exe.dev may take minutes; only an interrupted provision —
+// after a restart — is stuck.)
+func (sc *scheduler) provisioningNow(jobID *int64) bool {
+	if jobID == nil {
+		return false
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.provisioning[*jobID]
 }
 
 func timePtrNow() *time.Time { t := time.Now(); return &t }
@@ -918,7 +836,7 @@ func (sc *scheduler) reap() {
 			job, hasJob = jobs[*inst.JobID]
 		}
 		switch {
-		case inst.State == "provisioning" && now.Sub(inst.CreatedAt) > provisionTO:
+		case inst.State == "provisioning" && now.Sub(inst.CreatedAt) > provisionTO && !sc.provisioningNow(inst.JobID):
 			// crashed mid-provision (server restart): destroy and requeue
 			sc.reapInstance(inst, "provisioning did not finish; requeued")
 			if inst.JobID != nil {

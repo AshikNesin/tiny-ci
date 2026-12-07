@@ -779,6 +779,20 @@ func (q *Queries) SetInstanceExit(ctx context.Context, arg SetInstanceExitParams
 	return err
 }
 
+const setInstanceExternalID = `-- name: SetInstanceExternalID :exec
+UPDATE instances SET external_id = ? WHERE id = ?
+`
+
+type SetInstanceExternalIDParams struct {
+	ExternalID string `json:"external_id"`
+	ID         int64  `json:"id"`
+}
+
+func (q *Queries) SetInstanceExternalID(ctx context.Context, arg SetInstanceExternalIDParams) error {
+	_, err := q.db.ExecContext(ctx, setInstanceExternalID, arg.ExternalID, arg.ID)
+	return err
+}
+
 const setInstanceRunner = `-- name: SetInstanceRunner :exec
 UPDATE instances SET runner_name = ? WHERE id = ?
 `
@@ -793,8 +807,8 @@ func (q *Queries) SetInstanceRunner(ctx context.Context, arg SetInstanceRunnerPa
 	return err
 }
 
-const setInstanceRunning = `-- name: SetInstanceRunning :exec
-UPDATE instances SET state = 'running', external_id = ? WHERE id = ?
+const setInstanceRunning = `-- name: SetInstanceRunning :execrows
+UPDATE instances SET state = 'running', external_id = ? WHERE id = ? AND state = 'provisioning'
 `
 
 type SetInstanceRunningParams struct {
@@ -802,9 +816,12 @@ type SetInstanceRunningParams struct {
 	ID         int64  `json:"id"`
 }
 
-func (q *Queries) SetInstanceRunning(ctx context.Context, arg SetInstanceRunningParams) error {
-	_, err := q.db.ExecContext(ctx, setInstanceRunning, arg.ExternalID, arg.ID)
-	return err
+func (q *Queries) SetInstanceRunning(ctx context.Context, arg SetInstanceRunningParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setInstanceRunning, arg.ExternalID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const setJobAttempts = `-- name: SetJobAttempts :exec
@@ -879,9 +896,9 @@ func (q *Queries) SetJobConclusion(ctx context.Context, arg SetJobConclusionPara
 	return err
 }
 
-const setJobProvisioned = `-- name: SetJobProvisioned :exec
+const setJobProvisioned = `-- name: SetJobProvisioned :execrows
 UPDATE jobs SET instance_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ?,
-    state = 'runner_online', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    state = 'runner_online', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'provisioning'
 `
 
 type SetJobProvisionedParams struct {
@@ -892,15 +909,20 @@ type SetJobProvisionedParams struct {
 	ID            int64      `json:"id"`
 }
 
-func (q *Queries) SetJobProvisioned(ctx context.Context, arg SetJobProvisionedParams) error {
-	_, err := q.db.ExecContext(ctx, setJobProvisioned,
+// Guarded: a job that moved on while its VM booted (completed, requeued
+// by the reaper) is not pulled back; the caller destroys the VM.
+func (q *Queries) SetJobProvisioned(ctx context.Context, arg SetJobProvisionedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setJobProvisioned,
 		arg.InstanceID,
 		arg.RunnerName,
 		arg.RunnerID,
 		arg.ProvisionedAt,
 		arg.ID,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const setJobRoute = `-- name: SetJobRoute :exec

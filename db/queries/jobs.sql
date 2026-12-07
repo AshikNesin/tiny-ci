@@ -57,9 +57,11 @@ UPDATE jobs SET backend_id = ?, route_id = ?, waiting_since = NULL,
 UPDATE jobs SET state = 'waiting', note = ?, waiting_since = COALESCE(waiting_since, ?),
     updated_at = CURRENT_TIMESTAMP WHERE id = ?;
 
--- name: SetJobProvisioned :exec
+-- Guarded: a job that moved on while its VM booted (completed, requeued
+-- by the reaper) is not pulled back; the caller destroys the VM.
+-- name: SetJobProvisioned :execrows
 UPDATE jobs SET instance_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ?,
-    state = 'runner_online', updated_at = CURRENT_TIMESTAMP WHERE id = ?;
+    state = 'runner_online', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'provisioning';
 
 -- name: SetJobRunner :exec
 UPDATE jobs SET runner_name = ?, started_at = ?, state = 'running', updated_at = CURRENT_TIMESTAMP WHERE id = ?;
@@ -118,8 +120,11 @@ SELECT * FROM instances WHERE state != 'destroyed' ORDER BY id;
 -- name: ListLiveInstancesByBackend :many
 SELECT * FROM instances WHERE backend_id = ? AND state != 'destroyed';
 
--- name: SetInstanceRunning :exec
-UPDATE instances SET state = 'running', external_id = ? WHERE id = ?;
+-- name: SetInstanceRunning :execrows
+UPDATE instances SET state = 'running', external_id = ? WHERE id = ? AND state = 'provisioning';
+
+-- name: SetInstanceExternalID :exec
+UPDATE instances SET external_id = ? WHERE id = ?;
 
 -- name: SetInstanceRunner :exec
 UPDATE instances SET runner_name = ? WHERE id = ?;

@@ -1,0 +1,237 @@
+package srv
+
+// Placement: one pass over the queued and waiting jobs (PRD §4 step 2).
+//
+// loadPlacementPass reads everything a pass needs once; decide is the
+// pure per-job policy in front of the router (run context, installed
+// repo, fork policy, profiles, repo concurrency, retry backoff, then
+// route()); reserve books the capacity a routed job takes, so the next
+// job in the same pass sees it. The scheduler only applies the actions.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/ashiknesin/tiny-ci/db/dbgen"
+)
+
+// slotStates are the job states that hold (or are about to hold) a VM.
+var slotStates = []string{"routed", "provisioning", "runner_online", "running"}
+
+type placementPass struct {
+	routes   []routeRule
+	backends map[int64]backendSnapshot
+	// ruleUsage: rule → backend → VMs that rule placed there.
+	ruleUsage map[int64]map[int64]int
+	// repoSlots: repo → jobs holding a VM (repo concurrency cap).
+	repoSlots map[int64]int
+	profiles  map[string]dbgen.Profile
+	repos     map[int64]dbgen.Repo
+	now       time.Time
+}
+
+// jobRetry is the scheduler's in-memory retry state for one job.
+type jobRetry struct {
+	RunCtxTries    int
+	RunCtxFetching bool
+	RunCtxLastTry  time.Time
+	LastAttempt    time.Time // last provision attempt
+}
+
+type placementKind int
+
+const (
+	actNote        placementKind = iota // set State + Note
+	actFetchRunCtx                      // (re)fetch the workflow run, then note
+	actRoute                            // place on BackendID via RuleID
+)
+
+type placementAction struct {
+	Kind      placementKind
+	State     string
+	Note      string
+	BackendID int64
+	RuleID    int64
+}
+
+func note(state, msg string) placementAction {
+	return placementAction{Kind: actNote, State: state, Note: msg}
+}
+
+const runCtxMaxTries = 5
+
+// runCtxBackoff: 0, 2s, 4s, 8s, 16s between run-context fetches.
+func runCtxBackoff(tries int) time.Duration {
+	if tries == 0 {
+		return 0
+	}
+	return time.Duration(1<<tries) * time.Second
+}
+
+// provisionBackoff: 4s, 6s, 8s… capped at 60s after the nth failure.
+func provisionBackoff(attempts int64) time.Duration {
+	return min(time.Duration(attempts+1)*2*time.Second, 60*time.Second)
+}
+
+const retrySuffix = "; retrying in "
+
+// decide is the placement policy for one queued/waiting job. Pure: it
+// reads only the pass and its arguments.
+func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
+	// Run context (event/fork) is a precondition: the fork policy and the
+	// cache trust rule need it, and nothing a job reports may stand in.
+	if job.Event == "" {
+		const waitingNote = "waiting for workflow run details"
+		if !rt.RunCtxFetching && p.now.Sub(rt.RunCtxLastTry) >= runCtxBackoff(rt.RunCtxTries) {
+			return placementAction{Kind: actFetchRunCtx, State: "queued", Note: waitingNote}
+		}
+		return note("queued", waitingNote)
+	}
+
+	repo, ok := p.repos[job.RepoID]
+	if !ok {
+		return note("failed", "repository is no longer installed")
+	}
+	// Fork PR policy (PRD §7): refuse creates no VM.
+	if repo.ForkPolicy == "refuse" && job.ForkFullName != "" {
+		return note("refused", "refused: fork PR ("+job.ForkFullName+")")
+	}
+	profile, ok := p.profiles[job.Profile]
+	if !ok {
+		return note("failed", "profile "+job.Profile+" is not defined — add it on the Profiles page")
+	}
+	// Repo-allowed profiles: a fork cannot escalate by editing the label.
+	if allowed := parseStringList(repo.AllowedProfiles); len(allowed) > 0 && !containsString(allowed, job.Profile) {
+		return note("refused", "profile "+job.Profile+" is not allowed for this repository")
+	}
+	// Per-repo concurrency cap (PRD §7: burn/spend control): jobs holding
+	// a VM count, waiting ones (this one included) do not.
+	if repo.ConcurrencyLimit > 0 && int64(p.repoSlots[job.RepoID]) >= repo.ConcurrencyLimit {
+		return note("waiting", fmt.Sprintf("repo concurrency limit reached (%d running)", repo.ConcurrencyLimit))
+	}
+	// Backoff after a provision failure, keeping the failure visible.
+	if job.Attempts > 0 && !rt.LastAttempt.IsZero() {
+		if wait := provisionBackoff(job.Attempts) - p.now.Sub(rt.LastAttempt); wait > 0 {
+			reason, _, _ := strings.Cut(job.Note, retrySuffix)
+			return note("waiting", reason+retrySuffix+wait.Round(time.Second).String())
+		}
+	}
+
+	waitingSince := p.now
+	if job.WaitingSince != nil {
+		waitingSince = *job.WaitingSince
+	}
+	d := route(routeInput{
+		Job: jobForRoute{
+			RepoFullName: job.FullName, Visibility: repo.Visibility,
+			Profile: job.Profile, ProfileArch: profile.Arch,
+			RepoAllowedOnHost: repo.AllowHost != 0,
+			SandboxedFork:     job.ForkFullName != "" && repo.ForkPolicy == "sandbox",
+		},
+		Rules: p.routes, Backends: p.backends, RuleUsage: p.ruleUsage,
+		Now: p.now, WaitingSince: waitingSince,
+	})
+	if d.Chosen {
+		return placementAction{Kind: actRoute, State: "provisioning", BackendID: d.BackendID, RuleID: d.RuleID}
+	}
+	return note("waiting", d.Reason)
+}
+
+// reserve books one VM on backendID through ruleID for the rest of the
+// pass.
+func (p *placementPass) reserve(job dbgen.Job, backendID, ruleID int64) {
+	if b, ok := p.backends[backendID]; ok {
+		b.FreeSlots--
+		p.backends[backendID] = b
+	}
+	if p.ruleUsage[ruleID] == nil {
+		p.ruleUsage[ruleID] = map[int64]int{}
+	}
+	p.ruleUsage[ruleID][backendID]++
+	p.repoSlots[job.RepoID]++
+}
+
+func (p *placementPass) backendName(id int64) string {
+	if b, ok := p.backends[id]; ok {
+		return b.Name
+	}
+	return fmt.Sprintf("backend %d", id)
+}
+
+// loadPlacementPass reads the rules, backends, profiles, repos and current
+// occupancy. A backend's occupancy is its live VMs plus jobs routed to it
+// whose VM row does not exist yet (provisioning is asynchronous).
+func (sc *scheduler) loadPlacementPass(ctx context.Context, q *dbgen.Queries) (*placementPass, error) {
+	holding, err := q.ListJobsByState(ctx, slotStates)
+	if err != nil {
+		return nil, err
+	}
+	instances, err := q.ListInstances(ctx)
+	if err != nil {
+		return nil, err
+	}
+	occupied := map[int64]int{}
+	withVM := map[int64]bool{}
+	for _, inst := range instances {
+		occupied[inst.BackendID]++
+		if inst.JobID != nil {
+			withVM[*inst.JobID] = true
+		}
+	}
+	p := &placementPass{
+		routes:    sc.loadRoutes(ctx),
+		ruleUsage: map[int64]map[int64]int{},
+		repoSlots: map[int64]int{},
+		profiles:  map[string]dbgen.Profile{},
+		repos:     map[int64]dbgen.Repo{},
+		now:       time.Now(),
+	}
+	for _, j := range holding {
+		p.repoSlots[j.RepoID]++
+		if j.BackendID == nil {
+			continue
+		}
+		if !withVM[j.ID] {
+			occupied[*j.BackendID]++
+		}
+		if j.RouteID != nil {
+			if p.ruleUsage[*j.RouteID] == nil {
+				p.ruleUsage[*j.RouteID] = map[int64]int{}
+			}
+			p.ruleUsage[*j.RouteID][*j.BackendID]++
+		}
+	}
+	p.backends = sc.loadBackendSnapshots(ctx, occupied)
+	if rows, err := q.ListProfiles(ctx); err == nil {
+		for _, pr := range rows {
+			p.profiles[pr.Name] = pr
+		}
+	}
+	if rows, err := q.ListRepos(ctx); err == nil {
+		for _, r := range rows {
+			p.repos[r.ID] = r
+		}
+	}
+	return p, nil
+}
+
+// parseStringList decodes a JSON string list column ("" and "[]" = empty).
+func parseStringList(raw string) []string {
+	var out []string
+	if raw = strings.TrimSpace(raw); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}

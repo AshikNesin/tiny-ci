@@ -30,6 +30,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/ashiknesin/tiny-ci/agent"
+	"github.com/ashiknesin/tiny-ci/backend"
+	"github.com/ashiknesin/tiny-ci/backend/fake"
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
 )
 
@@ -80,6 +82,13 @@ func (s *Server) startDemo() error {
 	// token: only ever on a database the demo itself created.
 	if err := s.claimDemoDB(); err != nil {
 		return err
+	}
+	// Fake VMs stand in for exe.dev; the Mac is a real in-process agent.
+	s.scheduler.backends.factory = func(row dbgen.Backend) (backend.Backend, error) {
+		if row.Kind == "exedev" {
+			return fake.New(fake.Options{RunSeconds: 9, Slots: int(row.Slots)}), nil
+		}
+		return s.productionBackends(row)
 	}
 	// 1. Fake GitHub API (its key backs the sealed app credentials).
 	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
@@ -268,10 +277,13 @@ func seedDemoHistory(q *dbgen.Queries) error {
 			return instErr
 		}
 		instanceID, _ := instRes.LastInsertId()
-		if err := q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: name, ID: instanceID}); err != nil {
+		if _, err := q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: name, ID: instanceID}); err != nil {
 			return err
 		}
-		if err := q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
+		if err := q.SetJobRoute(ctx, dbgen.SetJobRouteParams{BackendID: &bid, ID: jobID}); err != nil {
+			return err
+		}
+		if _, err := q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
 			InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID,
 			ProvisionedAt: &started, ID: jobID,
 		}); err != nil {
