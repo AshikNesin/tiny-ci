@@ -106,7 +106,7 @@ export function ProfileDialog({
           ? "Profile saved"
           : {
               title: "Profile created",
-              description: `Workflows can now ask for runs-on: tiny-ci-${v.name}.`,
+              description: `Workflows can now ask for runs-on: ` + (v.name === "default" ? "tiny-ci (or tiny-ci-default)" : `tiny-ci-${v.name}`) + ".",
             },
       errorTitle: editing ? "Could not save the profile" : "Could not create the profile",
       fallback: "Unable to save the profile",
@@ -133,6 +133,7 @@ export function ProfileDialog({
           </DialogTitle>
           <DialogDescription>
             A named machine shape workflows ask for with{" "}
+            <span className={monoClass}>runs-on: tiny-ci</span> (the default profile) or{" "}
             <span className={monoClass}>runs-on: tiny-ci-&lt;name&gt;</span>. Labels never name a
             backend: routing decides where a profile runs.
           </DialogDescription>
@@ -161,7 +162,8 @@ export function ProfileDialog({
             hint={
               editing ? undefined : (
                 <>
-                  Workflows ask for <span className={monoClass}>tiny-ci-&#123;name&#125;</span>.
+                  Workflows ask for <span className={monoClass}>tiny-ci-&#123;name&#125;</span>. The default
+                  profile is plain <span className={monoClass}>tiny-ci</span>.
                 </>
               )
             }
