@@ -109,8 +109,8 @@ DELETE FROM repos WHERE installation_id = ? AND full_name NOT IN (sqlc.slice('na
 -- backends
 
 -- name: CreateBackend :execresult
-INSERT INTO backends (kind, name, slots, arch, spend_cap_cents, sealed_token)
-VALUES (?, ?, ?, ?, ?, ?);
+INSERT INTO backends (kind, name, slots, arch, spend_cap_cents, sealed_token, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
 
 -- name: GetBackend :one
 SELECT * FROM backends WHERE id = ?;

@@ -122,8 +122,8 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (sql.R
 
 const createBackend = `-- name: CreateBackend :execresult
 
-INSERT INTO backends (kind, name, slots, arch, spend_cap_cents, sealed_token)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO backends (kind, name, slots, arch, spend_cap_cents, sealed_token, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 `
 
 type CreateBackendParams struct {
@@ -399,7 +399,7 @@ func (q *Queries) GetAgentByToken(ctx context.Context, tokenHash string) (Agent,
 }
 
 const getBackend = `-- name: GetBackend :one
-SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at FROM backends WHERE id = ?
+SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at, updated_at FROM backends WHERE id = ?
 `
 
 func (q *Queries) GetBackend(ctx context.Context, id int64) (Backend, error) {
@@ -420,12 +420,13 @@ func (q *Queries) GetBackend(ctx context.Context, id int64) (Backend, error) {
 		&i.HealthNote,
 		&i.ConsecutiveFailures,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getBackendByName = `-- name: GetBackendByName :one
-SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at FROM backends WHERE name = ?
+SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at, updated_at FROM backends WHERE name = ?
 `
 
 func (q *Queries) GetBackendByName(ctx context.Context, name string) (Backend, error) {
@@ -446,6 +447,7 @@ func (q *Queries) GetBackendByName(ctx context.Context, name string) (Backend, e
 		&i.HealthNote,
 		&i.ConsecutiveFailures,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -689,7 +691,7 @@ func (q *Queries) ListAudit(ctx context.Context) ([]AuditLog, error) {
 }
 
 const listBackends = `-- name: ListBackends :many
-SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at FROM backends ORDER BY id
+SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at, updated_at FROM backends ORDER BY id
 `
 
 func (q *Queries) ListBackends(ctx context.Context) ([]Backend, error) {
@@ -716,6 +718,7 @@ func (q *Queries) ListBackends(ctx context.Context) ([]Backend, error) {
 			&i.HealthNote,
 			&i.ConsecutiveFailures,
 			&i.CreatedAt,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
