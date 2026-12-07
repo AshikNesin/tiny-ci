@@ -60,8 +60,11 @@ func testBackend(f *fakeExe) *Backend {
 func send(w http.ResponseWriter, s string) { _, _ = fmt.Fprint(w, s) }
 
 func TestCommands(t *testing.T) {
-	want := "new --standalone --name=tci-7 --tag=tiny-ci --cpu=4 --memory=8192MB --disk=20GB --image=ghcr.io/x/runner:1"
+	want := "new --name=tci-7 --tag=tiny-ci --cpu=4 --memory=8192MB --disk=20GB --image=ghcr.io/x/runner:1"
 	if got := newVMCommand("tci-7", 4, 8192, 20, "ghcr.io/x/runner:1"); got != want {
+		t.Fatalf("got %s", got)
+	}
+	if got := cpVMCommand("tci-base", "tci-7", 4, 8192); got != "cp tci-base tci-7 --cpu=4 --memory=8192MB --tag=tiny-ci" {
 		t.Fatalf("got %s", got)
 	}
 	if got := startRunnerCommand("tci-7", "QUJD"); !strings.Contains(got, "setsid nohup") || !strings.Contains(got, ">/tmp/tiny-ci-runner.log") {
@@ -79,6 +82,8 @@ func TestOrdinaryJSONAndLifecycle(t *testing.T) {
 			send(w, "{\"stdout\":\"c3RhcnRlZAo=\"}\n{\"exit_code\":0}\n")
 		case cmd == "ls --json":
 			send(w, `{"vms":[{"vm_name":"tci-1","status":"running","tags":["tiny-ci"]},{"vm_name":"other"}]}`)
+		case cmd == "ls tci-1": // Create's "has the VM materialized?" check
+			send(w, `{"vms":[{"vm_name":"tci-1","status":"running","tags":["tiny-ci"]}]}`)
 		case cmd == "rm tci-1":
 			send(w, `{"vm_name":"tci-1"}`)
 		default:
