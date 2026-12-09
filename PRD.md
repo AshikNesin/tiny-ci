@@ -294,6 +294,8 @@ It is tempting to say "pushes to main run on the Mac, fork PRs run on exe.dev" i
 | **Refuse** | No VM is created. The job stays queued in GitHub and the dashboard shows "refused: fork PR". Optionally tiny-ci cancels the run (needs one more App permission). | Private repos |
 | **Allow** | Treated like any other job in the repo. For private repos where forks are collaborators. | None |
 
+A fork PR's author writes its `runs-on`, and GitHub gives a job to any runner that has the labels it asks for, so no runner label can keep a fork PR job off a Mac runner started for another job in the same repository. Sandbox and Refuse are therefore enforced per repository: the first time tiny-ci sees a fork PR job in a repo whose policy is not Allow, it records it, withdraws any idle Mac runners of that repo, and from then on routes all of the repo's jobs away from the Mac (the Repositories page shows "runs fork PRs: kept off the Mac"). As a safety net, a fork PR job that still lands on a Mac runner (one that was already waiting when the first fork job appeared) has its VM destroyed as soon as GitHub reports it, and the GitHub job fails. A job whose run details cannot be read is treated as a fork for this check.
+
 ## 8. Caching
 
 A fresh VM per job normally means a cold start every time. These layers bring the speed back, in the order they will be built.

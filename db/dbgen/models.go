@@ -180,20 +180,21 @@ type Profile struct {
 }
 
 type Repo struct {
-	ID                 int64     `json:"id"`
-	InstallationID     int64     `json:"installation_id"`
-	FullName           string    `json:"full_name"`
-	Owner              string    `json:"owner"`
-	Name               string    `json:"name"`
-	Visibility         string    `json:"visibility"`
-	ForkPolicy         string    `json:"fork_policy"`
-	AllowHost          int64     `json:"allow_host"`
-	CacheWriteBranches string    `json:"cache_write_branches"`
-	AllowedProfiles    string    `json:"allowed_profiles"`
-	ConcurrencyLimit   int64     `json:"concurrency_limit"`
-	DefaultBranch      string    `json:"default_branch"`
-	UpdatedAt          time.Time `json:"updated_at"`
-	CreatedAt          time.Time `json:"created_at"`
+	ID                 int64      `json:"id"`
+	InstallationID     int64      `json:"installation_id"`
+	FullName           string     `json:"full_name"`
+	Owner              string     `json:"owner"`
+	Name               string     `json:"name"`
+	Visibility         string     `json:"visibility"`
+	ForkPolicy         string     `json:"fork_policy"`
+	AllowHost          int64      `json:"allow_host"`
+	CacheWriteBranches string     `json:"cache_write_branches"`
+	AllowedProfiles    string     `json:"allowed_profiles"`
+	ConcurrencyLimit   int64      `json:"concurrency_limit"`
+	DefaultBranch      string     `json:"default_branch"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	CreatedAt          time.Time  `json:"created_at"`
+	ForkSeenAt         *time.Time `json:"fork_seen_at"`
 }
 
 type Route struct {

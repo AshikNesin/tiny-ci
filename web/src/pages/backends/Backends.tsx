@@ -91,10 +91,21 @@ export function Backends() {
 function BackendCard({ backend }: { backend: Backend }) {
   const [token, setToken] = useState("");
   const [joinCode, setJoinCode] = useState<string | null>(null);
+  const [slots, setSlots] = useState(String(backend.slots));
+  const slotsValue = Number(slots);
+  const slotsValid = Number.isInteger(slotsValue) && slotsValue >= 1 && slotsValue <= 64;
+  // An online agent reports its own limit (agent.json); the lower one wins.
+  const agentLimit = Math.max(0, ...backend.agents.filter((a) => a.online).map((a) => a.slots));
 
-  const patch = useAction((v: { enabled?: boolean; token?: string }) => tinyCi.updateBackend(backend.id, v), {
+  const patch = useAction((v: { enabled?: boolean; token?: string; slots?: number }) => tinyCi.updateBackend(backend.id, v), {
     success: (_, v) =>
-      v.token ? "Token saved" : v.enabled ? "Host enabled" : "Host disabled",
+      v.token
+        ? "Token saved"
+        : v.slots !== undefined
+          ? `Slots set to ${v.slots}`
+          : v.enabled
+            ? "Host enabled"
+            : "Host disabled",
     errorTitle: "Could not update the host",
     fallback: "Unable to update the host",
     invalidate: [keys.backends, keys.router],
@@ -160,6 +171,43 @@ function BackendCard({ backend }: { backend: Backend }) {
         </CardAction>
       </CardHeader>
       <CardContent className="space-y-4">
+        <form
+          className="space-y-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!slotsValid || slotsValue === backend.slots) return;
+            void patch.run({ slots: slotsValue });
+          }}
+        >
+          <Label htmlFor={`backend-slots-${backend.id}`}>Slots</Label>
+          <div className="flex gap-2">
+            <Input
+              id={`backend-slots-${backend.id}`}
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={64}
+              className="w-24 tabular-nums"
+              value={slots}
+              onChange={(e) => setSlots(e.target.value)}
+            />
+            <Button
+              type="submit"
+              variant="outline"
+              disabled={!slotsValid || slotsValue === backend.slots || patch.isPending}
+            >
+              {patch.isPending ? <Loader2 className="animate-spin" /> : null}
+              Save
+            </Button>
+          </div>
+          <Text variant="meta" className="block">
+            {backend.kind === "exedev"
+              ? "How many exe.dev VMs may run at once."
+              : agentLimit > 0 && agentLimit < backend.slots
+                ? `The Mac's agent allows only ${agentLimit}, so ${agentLimit} are used. Raise "slots" in ~/.config/tiny-ci/agent.json on the Mac and restart the agent.`
+                : "How many job VMs may run at once on this Mac. The agent's own limit (slots in ~/.config/tiny-ci/agent.json) can lower it."}
+          </Text>
+        </form>
         {backend.kind === "exedev" ? (
           <>
             <DataFields>

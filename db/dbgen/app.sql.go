@@ -569,7 +569,7 @@ func (q *Queries) GetGithubApp(ctx context.Context) (GithubApp, error) {
 }
 
 const getRepo = `-- name: GetRepo :one
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at FROM repos WHERE id = ?
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at FROM repos WHERE id = ?
 `
 
 func (q *Queries) GetRepo(ctx context.Context, id int64) (Repo, error) {
@@ -590,12 +590,13 @@ func (q *Queries) GetRepo(ctx context.Context, id int64) (Repo, error) {
 		&i.DefaultBranch,
 		&i.UpdatedAt,
 		&i.CreatedAt,
+		&i.ForkSeenAt,
 	)
 	return i, err
 }
 
 const getRepoByFullName = `-- name: GetRepoByFullName :one
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at FROM repos WHERE full_name = ?
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at FROM repos WHERE full_name = ?
 `
 
 func (q *Queries) GetRepoByFullName(ctx context.Context, fullName string) (Repo, error) {
@@ -616,6 +617,7 @@ func (q *Queries) GetRepoByFullName(ctx context.Context, fullName string) (Repo,
 		&i.DefaultBranch,
 		&i.UpdatedAt,
 		&i.CreatedAt,
+		&i.ForkSeenAt,
 	)
 	return i, err
 }
@@ -902,7 +904,7 @@ func (q *Queries) ListInstallations(ctx context.Context) ([]Installation, error)
 }
 
 const listRepos = `-- name: ListRepos :many
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at FROM repos ORDER BY full_name
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at FROM repos ORDER BY full_name
 `
 
 func (q *Queries) ListRepos(ctx context.Context) ([]Repo, error) {
@@ -929,6 +931,7 @@ func (q *Queries) ListRepos(ctx context.Context) ([]Repo, error) {
 			&i.DefaultBranch,
 			&i.UpdatedAt,
 			&i.CreatedAt,
+			&i.ForkSeenAt,
 		); err != nil {
 			return nil, err
 		}
@@ -991,6 +994,25 @@ type MarkInstallationRemovedParams struct {
 func (q *Queries) MarkInstallationRemoved(ctx context.Context, arg MarkInstallationRemovedParams) error {
 	_, err := q.db.ExecContext(ctx, markInstallationRemoved, arg.RemovedAt, arg.ID)
 	return err
+}
+
+const markRepoForkSeen = `-- name: MarkRepoForkSeen :execrows
+UPDATE repos SET fork_seen_at = ? WHERE id = ? AND fork_seen_at IS NULL
+`
+
+type MarkRepoForkSeenParams struct {
+	ForkSeenAt *time.Time `json:"fork_seen_at"`
+	ID         int64      `json:"id"`
+}
+
+// MarkRepoForkSeen stamps the first fork PR job seen in a repo; rows is 1
+// only the first time.
+func (q *Queries) MarkRepoForkSeen(ctx context.Context, arg MarkRepoForkSeenParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markRepoForkSeen, arg.ForkSeenAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const markStaleAgentsOffline = `-- name: MarkStaleAgentsOffline :exec

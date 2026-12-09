@@ -264,16 +264,19 @@ func toCacheRow(c dbgen.ListCachesRow, backendNames map[int64]string) cacheRow {
 
 // repoRow is RepoRow.
 type repoRow struct {
-	ID                 int64     `json:"id"`
-	FullName           string    `json:"fullName"`
-	Visibility         string    `json:"visibility"`
-	ForkPolicy         string    `json:"forkPolicy"`
-	AllowHost          bool      `json:"allowHost"`
-	CacheWriteBranches []string  `json:"cacheWriteBranches"`
-	AllowedProfiles    []string  `json:"allowedProfiles"`
-	ConcurrencyLimit   int64     `json:"concurrencyLimit"`
-	DefaultBranch      string    `json:"defaultBranch"`
-	UpdatedAt          time.Time `json:"updatedAt"`
+	ID                 int64    `json:"id"`
+	FullName           string   `json:"fullName"`
+	Visibility         string   `json:"visibility"`
+	ForkPolicy         string   `json:"forkPolicy"`
+	AllowHost          bool     `json:"allowHost"`
+	CacheWriteBranches []string `json:"cacheWriteBranches"`
+	AllowedProfiles    []string `json:"allowedProfiles"`
+	ConcurrencyLimit   int64    `json:"concurrencyLimit"`
+	DefaultBranch      string   `json:"defaultBranch"`
+	// ForkSeenAt: when the first fork PR job was seen; with a fork policy
+	// other than "allow", the repo is then kept off hosts (forkLocked).
+	ForkSeenAt *time.Time `json:"forkSeenAt"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
 }
 
 func toRepoRow(rp dbgen.Repo) repoRow {
@@ -291,7 +294,7 @@ func toRepoRow(rp dbgen.Repo) repoRow {
 		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost != 0,
 		CacheWriteBranches: branches, AllowedProfiles: profiles,
 		ConcurrencyLimit: rp.ConcurrencyLimit, DefaultBranch: rp.DefaultBranch,
-		UpdatedAt: rp.UpdatedAt,
+		ForkSeenAt: rp.ForkSeenAt, UpdatedAt: rp.UpdatedAt,
 	}
 }
 

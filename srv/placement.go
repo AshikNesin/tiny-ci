@@ -130,6 +130,7 @@ func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
 			Profile: job.Profile, ProfileArch: profile.Arch,
 			RepoAllowedOnHost: repo.AllowHost != 0,
 			SandboxedFork:     sandboxedFork(job, repo),
+			ForkLocked:        forkLocked(repo),
 		},
 		Rules: p.routes, Backends: p.backends, RuleUsage: p.ruleUsage,
 		Now: p.now, WaitingSince: waitingSince,
