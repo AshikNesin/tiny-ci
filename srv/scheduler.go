@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -259,6 +260,19 @@ func (sc *scheduler) jobInProgress(githubJobID int64, runnerName string, runnerI
 	setRunner := func(q *dbgen.Queries) error {
 		return q.SetJobRunner(ctx, dbgen.SetJobRunnerParams{RunnerName: runnerName, StartedAt: &now, ID: job.ID})
 	}
+	// GitHub gives a JIT runner any queued job with its labels, not the
+	// one tiny-ci minted it for: with two jobs queued together (a matrix),
+	// job B's VM often runs job A. Follow the runner, not the plan.
+	if inst, ok := sc.runnerInstance(ctx, runnerName); ok && (inst.JobID == nil || *inst.JobID != job.ID) {
+		if !sc.adoptRunner(ctx, job, inst, runnerName, now) {
+			return
+		}
+		if job, err = q.GetJob(ctx, job.ID); err == nil {
+			sc.markRunning(job, runnerName)
+		}
+		sc.wakeNow()
+		return
+	}
 	switch job.State {
 	case "queued", "waiting":
 		// A runner tiny-ci did not create took the job (an unrelated
@@ -268,20 +282,150 @@ func (sc *scheduler) jobInProgress(githubJobID int64, runnerName string, runnerI
 			Event: "unknown runner " + runnerName, Set: setRunner,
 		})
 	case "provisioning", "runner_online", "running":
-		mode := sc.cacheModeFor(job)
 		if job.State != "running" &&
 			!sc.move(ctx, job.ID, jobMove{From: job.State, To: "running", Event: runnerName, Set: setRunner}) {
 			return // the job moved on (completed) while this webhook was in flight
 		}
-		_ = q.SetJobCacheMode(ctx, dbgen.SetJobCacheModeParams{CacheMode: mode, ID: job.ID})
-		if job.InstanceID != nil {
-			_ = q.SetInstanceRunner(ctx, dbgen.SetInstanceRunnerParams{RunnerName: runnerName, ID: *job.InstanceID})
-			sc.touchCacheUse(job)
-		}
+		sc.markRunning(job, runnerName)
 	default:
 		return
 	}
 	sc.wakeNow()
+}
+
+// markRunning records what follows a job's in_progress: its cache trust
+// mode, the runner on its instance, and cache use.
+func (sc *scheduler) markRunning(job dbgen.Job, runnerName string) {
+	ctx := context.Background()
+	q := dbgen.New(sc.s.DB)
+	_ = q.SetJobCacheMode(ctx, dbgen.SetJobCacheModeParams{CacheMode: sc.cacheModeFor(job), ID: job.ID})
+	if job.InstanceID != nil {
+		_ = q.SetInstanceRunner(ctx, dbgen.SetInstanceRunnerParams{RunnerName: runnerName, ID: *job.InstanceID})
+		sc.touchCacheUse(job)
+	}
+}
+
+// runnerInstance finds the live instance behind a runner name tiny-ci
+// minted ("tci-<instance id>", see provision).
+func (sc *scheduler) runnerInstance(ctx context.Context, runnerName string) (dbgen.Instance, bool) {
+	rest, ok := strings.CutPrefix(runnerName, "tci-")
+	if !ok {
+		return dbgen.Instance{}, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil {
+		return dbgen.Instance{}, false
+	}
+	inst, err := dbgen.New(sc.s.DB).GetInstance(ctx, id)
+	if err != nil || inst.State == "destroyed" || fmt.Sprintf("tci-%d", inst.ID) != runnerName {
+		return dbgen.Instance{}, false
+	}
+	return inst, true
+}
+
+// adoptRunner moves instance inst (whose runner just took job x) onto x,
+// in one transaction. The job the VM was minted for (prev) is not left
+// pointing at a runner that is busy with someone else's job:
+//   - if x had a VM of its own that is up, prev gets it (a swap);
+//   - otherwise prev goes back to the queue for a fresh VM (if prev is
+//     still provisioning, provision notices the adoption and requeues it).
+//
+// Without this, x's completion destroyed prev's planned VM, the runner
+// exiting "completed" prev, and prev's GitHub job stayed queued forever.
+func (sc *scheduler) adoptRunner(ctx context.Context, x dbgen.Job, inst dbgen.Instance, runnerName string, now time.Time) bool {
+	switch x.State {
+	case "queued", "waiting", "provisioning", "runner_online":
+	default:
+		return false // already running elsewhere or finished: a stale event
+	}
+	q := dbgen.New(sc.s.DB)
+	var prev *dbgen.Job
+	if inst.JobID != nil {
+		if p, err := q.GetJob(ctx, *inst.JobID); err == nil {
+			prev = &p
+		}
+	}
+	// x's own VM, if one is up and idle (its runner has not taken a job).
+	var spare *dbgen.Instance
+	if x.InstanceID != nil && *x.InstanceID != inst.ID {
+		if i2, err := q.GetInstance(ctx, *x.InstanceID); err == nil && i2.State == "running" {
+			spare = &i2
+		}
+	}
+
+	// The runner record and boot time travel with the VM.
+	var runnerID *int64
+	provisionedAt := &now
+	if prev != nil && prev.InstanceID != nil && *prev.InstanceID == inst.ID {
+		runnerID, provisionedAt = prev.RunnerID, prev.ProvisionedAt
+	}
+	prevNote := ""
+	if prev != nil {
+		prevNote = fmt.Sprintf(" (minted for job %d)", prev.GithubJobID)
+	}
+	backendID := inst.BackendID
+	steps := []jobStep{{JobID: x.ID, Move: jobMove{
+		From: x.State, To: "running", Event: runnerName + prevNote,
+		Set: func(q *dbgen.Queries) error {
+			if err := q.SetInstanceJob(ctx, dbgen.SetInstanceJobParams{JobID: &x.ID, ID: inst.ID}); err != nil {
+				return err
+			}
+			if err := q.SetJobInstance(ctx, dbgen.SetJobInstanceParams{
+				InstanceID: &inst.ID, BackendID: &backendID, RunnerName: runnerName,
+				RunnerID: runnerID, ProvisionedAt: provisionedAt, ID: x.ID,
+			}); err != nil {
+				return err
+			}
+			if spare != nil && (prev == nil || !canTakeSpare(*prev)) {
+				// Nobody to hand x's idle VM to: unowned, it is adopted
+				// by the next job its runner takes, or reaped when idle.
+				if err := q.SetInstanceJob(ctx, dbgen.SetInstanceJobParams{JobID: nil, ID: spare.ID}); err != nil {
+					return err
+				}
+			}
+			return q.SetJobRunner(ctx, dbgen.SetJobRunnerParams{RunnerName: runnerName, StartedAt: &now, ID: x.ID})
+		},
+	}}}
+	if prev != nil && canTakeSpare(*prev) {
+		took := fmt.Sprintf("its runner %s took job %d", runnerName, x.GithubJobID)
+		switch {
+		case spare != nil:
+			sp, spBackend := *spare, spare.BackendID
+			steps = append(steps, jobStep{JobID: prev.ID, Move: jobMove{
+				From: prev.State, To: "runner_online",
+				Note: took + "; runs on " + x.RunnerName + " instead",
+				Set: func(q *dbgen.Queries) error {
+					if err := q.SetInstanceJob(ctx, dbgen.SetInstanceJobParams{JobID: &prev.ID, ID: sp.ID}); err != nil {
+						return err
+					}
+					return q.SetJobInstance(ctx, dbgen.SetJobInstanceParams{
+						InstanceID: &sp.ID, BackendID: &spBackend, RunnerName: x.RunnerName,
+						RunnerID: x.RunnerID, ProvisionedAt: x.ProvisionedAt, ID: prev.ID,
+					})
+				},
+			}})
+		case prev.State == "runner_online":
+			steps = append(steps, jobStep{JobID: prev.ID, Move: jobMove{
+				From: prev.State, To: "queued", Note: took + "; requeued for a new VM",
+				Set: func(q *dbgen.Queries) error { return q.ClearJobInstance(ctx, prev.ID) },
+			}})
+		}
+	}
+	moved, err := jobLedger{db: sc.s.DB}.moveAll(ctx, steps...)
+	if err != nil {
+		slog.Error("scheduler: adopt runner", "job", x.ID, "runner", runnerName, "error", err)
+	}
+	if moved {
+		slog.Info("scheduler: runner took a different job than it was minted for",
+			"runner", runnerName, "job", x.GithubJobID, "minted_for", prevNote)
+	}
+	return moved
+}
+
+// canTakeSpare: may this job (whose VM was adopted) be given another VM?
+// Only while it still waits for its runner.
+func canTakeSpare(j dbgen.Job) bool {
+	return j.State == "provisioning" || j.State == "runner_online"
 }
 
 // cacheModeFor applies the cache trust rule (cacheMode, PRD §8) to a job,
@@ -676,15 +820,36 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	// cancelled, instance reaped): then this VM has no job, destroy it.
 	now := time.Now()
 	instOK, _ := q.SetInstanceRunning(ctx, dbgen.SetInstanceRunningParams{ExternalID: inst.ExternalID, ID: instanceID})
-	jobOK := instOK > 0 && sc.move(ctx, job.ID, jobMove{
-		From: "provisioning", To: "runner_online", Event: backendRow.Name + " · " + inst.ExternalID,
-		Set: func(q *dbgen.Queries) error {
-			return q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
-				InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID,
-				ProvisionedAt: &now, ID: job.ID,
-			})
-		},
-	})
+	jobOK := false
+	if instOK > 0 {
+		var err error
+		jobOK, err = jobLedger{db: sc.s.DB}.move(ctx, job.ID, jobMove{
+			From: "provisioning", To: "runner_online", Event: backendRow.Name + " · " + inst.ExternalID,
+			Set: func(q *dbgen.Queries) error {
+				// The runner may already have taken another job
+				// (adoptRunner) while the VM booted.
+				if cur, err := q.GetInstance(ctx, instanceID); err != nil {
+					return err
+				} else if cur.JobID == nil || *cur.JobID != job.ID {
+					return errRunnerAdopted
+				}
+				return q.SetJobProvisioned(ctx, dbgen.SetJobProvisionedParams{
+					InstanceID: &instanceID, RunnerName: name, RunnerID: &runnerID,
+					ProvisionedAt: &now, ID: job.ID,
+				})
+			},
+		})
+		if err != nil && !errors.Is(err, errRunnerAdopted) {
+			slog.Error("scheduler: job transition", "job", job.ID, "error", err)
+		}
+	}
+	if !jobOK && instOK > 0 && sc.adoptedWhileBooting(job, instanceID, runnerID) {
+		// This VM's runner is busy with another job: keep it, watch it.
+		sc.clearBackendFailure(backendID)
+		sc.wakeNow()
+		go sc.awaitExit(instanceID, inst.ExternalID, backendID)
+		return
+	}
 	if !jobOK {
 		dctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		_ = be.Destroy(dctx, inst.ExternalID)
@@ -699,7 +864,34 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 
 	// 5. Watch for the runner exiting (crash safety net; teardown is
 	// normally webhook-driven).
-	go sc.awaitExit(job.ID, instanceID, inst.ExternalID, backendID)
+	go sc.awaitExit(instanceID, inst.ExternalID, backendID)
+}
+
+var errRunnerAdopted = errors.New("the runner took another job")
+
+// adoptedWhileBooting: did another job adopt this VM's runner before
+// provision could record it? Then the adopter gets the runner record and
+// the job the VM was meant for goes back to the queue (unless adoptRunner
+// already handed it a spare VM).
+func (sc *scheduler) adoptedWhileBooting(job dbgen.Job, instanceID, runnerID int64) bool {
+	ctx := context.Background()
+	q := dbgen.New(sc.s.DB)
+	cur, err := q.GetInstance(ctx, instanceID)
+	if err != nil || cur.State == "destroyed" || cur.JobID == nil || *cur.JobID == job.ID {
+		return false
+	}
+	if owner, err := q.GetJob(ctx, *cur.JobID); err == nil &&
+		owner.InstanceID != nil && *owner.InstanceID == instanceID && owner.RunnerID == nil {
+		_ = q.SetJobInstance(ctx, dbgen.SetJobInstanceParams{
+			InstanceID: owner.InstanceID, BackendID: owner.BackendID, RunnerName: owner.RunnerName,
+			RunnerID: &runnerID, ProvisionedAt: owner.ProvisionedAt, ID: owner.ID,
+		})
+	}
+	sc.move(ctx, job.ID, jobMove{
+		From: "provisioning", To: "queued",
+		Note: fmt.Sprintf("its runner tci-%d took another job while booting; requeued for a new VM", instanceID),
+	})
+	return true
 }
 
 // dropRunnerRecord deletes a JIT runner registration whose VM never ran
@@ -717,8 +909,10 @@ func (sc *scheduler) dropRunnerRecord(repo dbgen.Repo, runnerID int64) {
 
 // awaitExit waits for the runner process to end and, if GitHub has not
 // reported completion by then, completes the job itself (the VM is
-// destroyed either way — PRD §6: no VM outlives its job).
-func (sc *scheduler) awaitExit(jobID, instanceID int64, externalID string, backendID int64) {
+// destroyed either way — PRD §6: no VM outlives its job). The job is the
+// one the instance belongs to when the runner exits: adoptRunner may have
+// moved it since the watch began.
+func (sc *scheduler) awaitExit(instanceID int64, externalID string, backendID int64) {
 	be := sc.backendFor(backendID)
 	if be == nil {
 		return
@@ -746,9 +940,36 @@ func (sc *scheduler) awaitExit(jobID, instanceID int64, externalID string, backe
 			}
 			continue
 		}
-		job, jerr := q.GetJob(ctx, jobID)
-		if jerr != nil || job.State == "completed" || job.State == "cleaned" || job.State == "refused" {
+		if inst.JobID == nil {
 			_ = q.MarkInstanceDestroyed(ctx, dbgen.MarkInstanceDestroyedParams{DestroyedAt: timePtrNow(), ID: instanceID})
+			return
+		}
+		jobID := *inst.JobID
+		job, jerr := q.GetJob(ctx, jobID)
+		if jerr != nil || job.State == "completed" || job.State == "cleaned" || job.State == "refused" ||
+			job.InstanceID == nil || *job.InstanceID != instanceID {
+			_ = q.MarkInstanceDestroyed(ctx, dbgen.MarkInstanceDestroyedParams{DestroyedAt: timePtrNow(), ID: instanceID})
+			return
+		}
+		if job.State == "runner_online" && job.Attempts < healthFlunk {
+			// The runner exited without ever taking this job (GitHub never
+			// said in_progress for it): the job is still queued on GitHub,
+			// so completing it here would strand it. Give it a new VM.
+			_ = q.MarkInstanceDestroyed(ctx, dbgen.MarkInstanceDestroyedParams{DestroyedAt: timePtrNow(), ID: instanceID})
+			if sc.move(ctx, job.ID, jobMove{
+				From: job.State, To: "queued", Note: "runner exited before taking the job; requeued",
+				Set: func(q *dbgen.Queries) error {
+					if err := q.SetJobAttempts(ctx, dbgen.SetJobAttemptsParams{Attempts: job.Attempts + 1, ID: job.ID}); err != nil {
+						return err
+					}
+					return q.ClearJobInstance(ctx, job.ID)
+				},
+			}) {
+				if repo, err := q.GetRepo(ctx, job.RepoID); err == nil && job.RunnerID != nil {
+					sc.dropRunnerRecord(repo, *job.RunnerID)
+				}
+				sc.wakeNow()
+			}
 			return
 		}
 		// The runner died before GitHub reported completion.
@@ -869,7 +1090,8 @@ func (sc *scheduler) reap() {
 			job, hasJob = jobs[*inst.JobID]
 		}
 		switch {
-		case inst.State == "provisioning" && now.Sub(inst.CreatedAt) > provisionTO && !sc.provisioningNow(inst.JobID):
+		case inst.State == "provisioning" && now.Sub(inst.CreatedAt) > provisionTO && !sc.provisioningNow(inst.JobID) &&
+			!(hasJob && job.State == "running"): // adopted mid-boot: its runner is working
 			// crashed mid-provision (server restart): destroy and requeue
 			sc.reapInstance(inst, "provisioning did not finish; requeued")
 			if hasJob {
@@ -886,6 +1108,10 @@ func (sc *scheduler) reap() {
 					return q.SetJobCleaned(ctx, dbgen.SetJobCleanedParams{CleanedAt: &cnow, ID: job.ID})
 				},
 			})
+		case inst.State == "running" && inst.JobID == nil && now.Sub(inst.CreatedAt) > runnerIdle:
+			// a spare VM nobody adopted (adoptRunner): its runner never
+			// took a job within the idle limit
+			sc.reapInstance(inst, "unowned runner idle")
 		default:
 			if inst.State != "running" {
 				break
@@ -998,7 +1224,7 @@ func (sc *scheduler) recoverJobs() {
 		if err != nil || inst.State == "destroyed" {
 			sc.move(ctx, job.ID, requeue)
 		} else {
-			go sc.awaitExit(job.ID, inst.ID, inst.ExternalID, inst.BackendID)
+			go sc.awaitExit(inst.ID, inst.ExternalID, inst.BackendID)
 		}
 	}
 }
@@ -1085,6 +1311,6 @@ func (sc *scheduler) onHubEvent(ev hubEvent) {
 			sc.reapInstance(inst, "runner exited with no job attached")
 			return
 		}
-		go sc.awaitExit(*inst.JobID, inst.ID, inst.ExternalID, inst.BackendID)
+		go sc.awaitExit(inst.ID, inst.ExternalID, inst.BackendID)
 	}
 }

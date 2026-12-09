@@ -62,6 +62,15 @@ UPDATE jobs SET waiting_since = COALESCE(waiting_since, ?) WHERE id = ?;
 -- name: SetJobProvisioned :exec
 UPDATE jobs SET instance_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ? WHERE id = ?;
 
+-- SetJobInstance moves a VM's bookkeeping onto the job its runner really
+-- took (scheduler.adoptRunner): GitHub hands a JIT runner any queued job
+-- with its labels, not the one it was minted for.
+-- name: SetJobInstance :exec
+UPDATE jobs SET instance_id = ?, backend_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ? WHERE id = ?;
+
+-- name: ClearJobInstance :exec
+UPDATE jobs SET instance_id = NULL, runner_name = '', runner_id = NULL, provisioned_at = NULL WHERE id = ?;
+
 -- name: SetJobRunner :exec
 UPDATE jobs SET runner_name = ?, started_at = ? WHERE id = ?;
 
@@ -124,6 +133,9 @@ UPDATE instances SET state = 'running', external_id = ? WHERE id = ? AND state =
 
 -- name: SetInstanceExternalID :exec
 UPDATE instances SET external_id = ? WHERE id = ?;
+
+-- name: SetInstanceJob :exec
+UPDATE instances SET job_id = ? WHERE id = ?;
 
 -- name: SetInstanceRunner :exec
 UPDATE instances SET runner_name = ? WHERE id = ?;
