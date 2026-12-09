@@ -15,6 +15,7 @@ func TestJobTransitions(t *testing.T) {
 		{"provisioning", "runner_online"}, {"provisioning", "queued"},
 		{"runner_online", "running"}, {"running", "completed"}, {"completed", "cleaned"},
 		{"runner_online", "cleaned"}, {"queued", "completed"}, {"queued", "refused"},
+		{"runner_online", "queued"}, // its runner took another job (adoptRunner)
 	}
 	for _, e := range allowed {
 		if !canMove(e[0], e[1]) {

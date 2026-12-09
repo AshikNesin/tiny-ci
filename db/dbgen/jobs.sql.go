@@ -12,6 +12,15 @@ import (
 	"time"
 )
 
+const clearJobInstance = `-- name: ClearJobInstance :exec
+UPDATE jobs SET instance_id = NULL, runner_name = '', runner_id = NULL, provisioned_at = NULL WHERE id = ?
+`
+
+func (q *Queries) ClearJobInstance(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, clearJobInstance, id)
+	return err
+}
+
 const countActiveJobs = `-- name: CountActiveJobs :one
 SELECT COUNT(*) AS n FROM jobs
 WHERE state IN ('waiting','routed','provisioning','runner_online','running')
@@ -793,6 +802,20 @@ func (q *Queries) SetInstanceExternalID(ctx context.Context, arg SetInstanceExte
 	return err
 }
 
+const setInstanceJob = `-- name: SetInstanceJob :exec
+UPDATE instances SET job_id = ? WHERE id = ?
+`
+
+type SetInstanceJobParams struct {
+	JobID *int64 `json:"job_id"`
+	ID    int64  `json:"id"`
+}
+
+func (q *Queries) SetInstanceJob(ctx context.Context, arg SetInstanceJobParams) error {
+	_, err := q.db.ExecContext(ctx, setInstanceJob, arg.JobID, arg.ID)
+	return err
+}
+
 const setInstanceRunner = `-- name: SetInstanceRunner :exec
 UPDATE instances SET runner_name = ? WHERE id = ?
 `
@@ -892,6 +915,34 @@ type SetJobConclusionParams struct {
 
 func (q *Queries) SetJobConclusion(ctx context.Context, arg SetJobConclusionParams) error {
 	_, err := q.db.ExecContext(ctx, setJobConclusion, arg.Conclusion, arg.FinishedAt, arg.ID)
+	return err
+}
+
+const setJobInstance = `-- name: SetJobInstance :exec
+UPDATE jobs SET instance_id = ?, backend_id = ?, runner_name = ?, runner_id = ?, provisioned_at = ? WHERE id = ?
+`
+
+type SetJobInstanceParams struct {
+	InstanceID    *int64     `json:"instance_id"`
+	BackendID     *int64     `json:"backend_id"`
+	RunnerName    string     `json:"runner_name"`
+	RunnerID      *int64     `json:"runner_id"`
+	ProvisionedAt *time.Time `json:"provisioned_at"`
+	ID            int64      `json:"id"`
+}
+
+// SetJobInstance moves a VM's bookkeeping onto the job its runner really
+// took (scheduler.adoptRunner): GitHub hands a JIT runner any queued job
+// with its labels, not the one it was minted for.
+func (q *Queries) SetJobInstance(ctx context.Context, arg SetJobInstanceParams) error {
+	_, err := q.db.ExecContext(ctx, setJobInstance,
+		arg.InstanceID,
+		arg.BackendID,
+		arg.RunnerName,
+		arg.RunnerID,
+		arg.ProvisionedAt,
+		arg.ID,
+	)
 	return err
 }
 
