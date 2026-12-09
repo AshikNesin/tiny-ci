@@ -68,3 +68,16 @@ func jobCeiling(profileMaxMinutes int64, sandboxedFork bool) time.Duration {
 func sandboxedFork(job dbgen.Job, repo dbgen.Repo) bool {
 	return job.ForkFullName != "" && repo.ForkPolicy == "sandbox"
 }
+
+// forkLocked: the repo has run fork PR jobs that it does not trust (fork
+// policy "sandbox" or "refuse"), so none of its jobs may use a host:
+// runner labels cannot keep a fork job off a host runner started for a
+// trusted job in the same repo (PRD §7).
+func forkLocked(repo dbgen.Repo) bool {
+	return repo.ForkSeenAt != nil && repo.ForkPolicy != "allow"
+}
+
+// untrustedFork: a fork PR job the repo does not treat like its own.
+func untrustedFork(job dbgen.Job, repo dbgen.Repo) bool {
+	return job.ForkFullName != "" && repo.ForkPolicy != "allow"
+}

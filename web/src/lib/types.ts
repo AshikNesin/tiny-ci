@@ -183,6 +183,8 @@ export interface RepoRow {
   allowedProfiles: string[];
   concurrencyLimit: number;
   defaultBranch: string;
+  /** First fork PR job seen; unless forkPolicy is "allow", the repo is kept off the Mac. */
+  forkSeenAt: string | null;
   updatedAt: string;
 }
 

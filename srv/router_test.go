@@ -183,6 +183,35 @@ func TestRouteEligibility(t *testing.T) {
 		})
 	}
 
+	// PRD §7: once a repo has run fork PRs it does not trust, none of its
+	// jobs use a host (labels cannot keep a fork job off a host runner).
+	t.Run("fork-locked repo keeps every job off the Mac", func(t *testing.T) {
+		job := jobForRoute{
+			RepoFullName: "acme/x", Visibility: "private", Profile: "default", ProfileArch: "either",
+			ForkLocked: true,
+		}
+		macOnly := map[int64]backendSnapshot{20: snap(20, "Mac mini", "agent", "arm64", 3, true, false, true, true)}
+		d := route(routeInput{Job: job, Rules: []routeRule{rule}, Backends: macOnly, Now: baseNow})
+		if d.Chosen {
+			t.Fatal("a fork-locked repo's job must not land on an agent backend")
+		}
+		if !strings.Contains(d.Reason, "it runs fork PRs") {
+			t.Fatalf("reason: %q", d.Reason)
+		}
+		withExe := map[int64]backendSnapshot{
+			20: macOnly[20],
+			30: snap(30, "exe.dev", "exedev", "either", 3, true, true, true, true),
+		}
+		d = route(routeInput{Job: job, Rules: []routeRule{rule}, Backends: withExe, Now: baseNow})
+		if !d.Chosen || d.BackendID != 30 {
+			t.Fatalf("a fork-locked repo's job goes to exe.dev: %+v", d)
+		}
+		job.RepoAllowedOnHost, job.Visibility = true, "public"
+		if d := route(routeInput{Job: job, Rules: []routeRule{rule}, Backends: macOnly, Now: baseNow}); d.Chosen {
+			t.Fatal("the public repo's host switch must not override the fork lock")
+		}
+	})
+
 	t.Run("disabled, unhealthy and spent backends are skipped", func(t *testing.T) {
 		d := route(routeInput{
 			Job: job, Rules: []routeRule{{ID: 1, Backends: []routeBackend{{BackendID: 20}, {BackendID: 30}, {BackendID: 40}}}},

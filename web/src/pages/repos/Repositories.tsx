@@ -207,6 +207,16 @@ function RepoRow({ repo }: { repo: RepoRow }) {
             {draft.allowHost ? "allowed" : "not on Mac"}
           </Label>
         </div>
+        {repo.forkSeenAt && draft.forkPolicy !== "allow" ? (
+          <Text
+            variant="meta"
+            tone="warning"
+            className="mt-1 block"
+            title="A fork PR's author chooses its runs-on labels, so any Mac runner started for this repo could pick up a fork PR job. Its jobs run on exe.dev; set the fork policy to Allow to use the Mac again."
+          >
+            runs fork PRs: kept off the Mac
+          </Text>
+        ) : null}
       </TableCell>
       <TableCell>
         <Input

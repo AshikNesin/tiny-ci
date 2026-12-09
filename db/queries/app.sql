@@ -103,6 +103,11 @@ UPDATE repos SET
     allowed_profiles = ?, concurrency_limit = ?, updated_at = CURRENT_TIMESTAMP
 WHERE id = ?;
 
+-- MarkRepoForkSeen stamps the first fork PR job seen in a repo; rows is 1
+-- only the first time.
+-- name: MarkRepoForkSeen :execrows
+UPDATE repos SET fork_seen_at = ? WHERE id = ? AND fork_seen_at IS NULL;
+
 -- name: GetRepo :one
 SELECT * FROM repos WHERE id = ?;
 

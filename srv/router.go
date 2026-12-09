@@ -65,13 +65,20 @@ type jobForRoute struct {
 	// SandboxedFork: a fork PR in a repo whose fork policy is "sandbox"
 	// (PRD §7): it runs on exe.dev only, whatever the repo's host switch.
 	SandboxedFork bool
+	// ForkLocked: the repo has run fork PR jobs and does not trust them
+	// (fork policy not "allow"). GitHub gives a job to any runner with the
+	// labels it asks for, and a fork's author writes runs-on, so a fork
+	// job could take a host runner started for any job of this repo: none
+	// of its jobs may use a host (trust.go forkLocked).
+	ForkLocked bool
 }
 
 // hostAllowed: may this job run on an agent (host) backend? Private repos
 // may; public repos only with the per-repo switch (SEC-1); a sandboxed
-// fork PR never may (PRD §7).
+// fork PR never may, nor any job of a repo that runs untrusted fork PRs
+// (PRD §7).
 func (j jobForRoute) hostAllowed() bool {
-	if j.SandboxedFork {
+	if j.SandboxedFork || j.ForkLocked {
 		return false
 	}
 	return j.Visibility != "public" || j.RepoAllowedOnHost
@@ -231,6 +238,8 @@ func blockedRuleReason(rule *routeRule, job jobForRoute, backends map[int64]back
 			// the backend is up or not (SEC-1, PRD §7).
 			if job.SandboxedFork {
 				reasons = append(reasons, b.Name+" does not take fork PRs (fork policy: sandbox, exe.dev only)")
+			} else if job.ForkLocked {
+				reasons = append(reasons, b.Name+" does not take this repo's jobs: it runs fork PRs (set its fork policy to allow to use the host)")
 			} else {
 				reasons = append(reasons, b.Name+" does not take public-repo jobs (per-repo switch off)")
 			}

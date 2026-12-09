@@ -236,14 +236,179 @@ func (sc *scheduler) fetchRunContext(job dbgen.Job) {
 		slog.Error("scheduler: giving up on run context; job stays untrusted", "job", job.ID, "error", err)
 		rc = runContext{Event: "unknown", TargetFullName: job.FullName}
 	}
-	fork := ""
-	if rc.Event == "pull_request" && rc.HeadRepo != "" && rc.HeadRepo != rc.TargetFullName {
-		fork = rc.HeadRepo
-	}
+	fork := forkOf(rc)
 	if err := q.SetJobRunContext(ctx, dbgen.SetJobRunContextParams{
 		HeadBranch: rc.HeadBranch, Event: rc.Event, ForkFullName: fork, ID: job.ID,
 	}); err != nil {
 		slog.Error("scheduler: save run context", "error", err)
+	}
+	if fork != "" {
+		sc.forkSeen(job.RepoID)
+	}
+}
+
+// forkOf: the fork a run came from ("" when it is not a fork PR).
+func forkOf(rc runContext) string {
+	if rc.Event == "pull_request" && rc.HeadRepo != "" && rc.HeadRepo != rc.TargetFullName {
+		return rc.HeadRepo
+	}
+	return ""
+}
+
+// forkSeen records the repo's first fork PR job. If the repo does not
+// trust forks (forkLocked), routing keeps its jobs off hosts from now on.
+func (sc *scheduler) forkSeen(repoID int64) {
+	ctx := context.Background()
+	q := dbgen.New(sc.s.DB)
+	n, err := q.MarkRepoForkSeen(ctx, dbgen.MarkRepoForkSeenParams{ForkSeenAt: timePtrNow(), ID: repoID})
+	if err != nil || n == 0 {
+		return
+	}
+	if repo, err := q.GetRepo(ctx, repoID); err == nil && forkLocked(repo) {
+		slog.Warn("scheduler: repo runs fork PRs; keeping its jobs off hosts", "repo", repo.FullName, "fork_policy", repo.ForkPolicy)
+		sc.withdrawLockedHostRunners(ctx)
+	}
+}
+
+// withdrawLockedHostRunners destroys host VMs whose runner still waits for
+// a job of a fork-locked repo: it would take a fork job as readily as the
+// one it was started for. The job goes back to the queue (and so to
+// exe.dev). Run on every placement pass, it also catches a VM that was
+// already provisioning when the repo was locked.
+func (sc *scheduler) withdrawLockedHostRunners(ctx context.Context) {
+	q := dbgen.New(sc.s.DB)
+	jobs, err := q.ListJobsByState(ctx, []string{"runner_online"})
+	if err != nil || len(jobs) == 0 {
+		return
+	}
+	var kinds map[int64]string
+	repos := map[int64]dbgen.Repo{}
+	for _, job := range jobs {
+		if job.InstanceID == nil {
+			continue
+		}
+		repo, ok := repos[job.RepoID]
+		if !ok {
+			if repo, err = q.GetRepo(ctx, job.RepoID); err != nil {
+				continue
+			}
+			repos[job.RepoID] = repo
+		}
+		if !forkLocked(repo) {
+			continue
+		}
+		inst, err := q.GetInstance(ctx, *job.InstanceID)
+		if err != nil || inst.State == "destroyed" {
+			continue
+		}
+		if kinds == nil {
+			kinds = map[int64]string{}
+			if rows, err := q.ListBackends(ctx); err == nil {
+				for _, b := range rows {
+					kinds[b.ID] = b.Kind
+				}
+			}
+		}
+		if kinds[inst.BackendID] != "agent" {
+			continue
+		}
+		const why = "repo runs fork PRs: idle host runner withdrawn"
+		if !sc.move(ctx, job.ID, jobMove{
+			From: "runner_online", To: "queued", Note: why + "; requeued",
+			Set: func(q *dbgen.Queries) error { return q.ClearJobInstance(ctx, job.ID) },
+		}) {
+			continue // its runner took a job meanwhile: guardHostRunner checks that one
+		}
+		sc.reapInstance(inst, why)
+		if job.RunnerID != nil {
+			sc.dropRunnerRecord(repo, *job.RunnerID)
+		}
+		sc.wakeNow()
+	}
+}
+
+// guardHostRunner is the safety net behind forkLocked: a fork PR job the
+// repo does not trust must never run on a host, but routing cannot stop a
+// host runner that was already up when the first fork job appeared. If
+// one took such a job, its VM is destroyed at once (the GitHub job then
+// fails). A job whose run context cannot be read is treated as a fork.
+func (sc *scheduler) guardHostRunner(jobID int64, runnerName string) {
+	ctx := sc.ctx
+	q := dbgen.New(sc.s.DB)
+	inst, ok := sc.runnerInstance(ctx, runnerName)
+	if !ok {
+		return
+	}
+	if b, err := q.GetBackend(ctx, inst.BackendID); err != nil || b.Kind != "agent" {
+		return
+	}
+	job, err := q.GetJob(ctx, jobID)
+	if err != nil {
+		return
+	}
+	repo, err := q.GetRepo(ctx, job.RepoID)
+	if err != nil {
+		return
+	}
+	// A job taken straight from the queue may not have its run context yet.
+	for try := 0; job.Event == "" && try < 3; try++ {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		rc, err := sc.s.getRunContext(ctx, repo.InstallationID, repo.Owner, repo.Name, job.RunID)
+		if err != nil {
+			continue
+		}
+		fork := forkOf(rc)
+		if err := q.SetJobRunContext(ctx, dbgen.SetJobRunContextParams{
+			HeadBranch: rc.HeadBranch, Event: rc.Event, ForkFullName: fork, ID: job.ID,
+		}); err == nil {
+			job.Event, job.ForkFullName, job.HeadBranch = rc.Event, fork, rc.HeadBranch
+		}
+	}
+	var reason string
+	switch {
+	case job.Event == "":
+		reason = "could not confirm the job is not a fork PR; host VM destroyed"
+	case untrustedFork(job, repo):
+		sc.forkSeen(repo.ID)
+		reason = fmt.Sprintf("fork PR (%s) took a host runner; VM destroyed (fork policy: %s)", job.ForkFullName, repo.ForkPolicy)
+	default:
+		return
+	}
+	slog.Warn("scheduler: stopped a job on a host runner", "job", job.GithubJobID, "runner", runnerName, "reason", reason)
+	// Re-read: adoption may have moved the VM to this job since the lookup.
+	if cur, err := q.GetInstance(ctx, inst.ID); err == nil {
+		inst = cur
+	}
+	if inst.JobID != nil && *inst.JobID != job.ID {
+		// Not adopted (e.g. a refused fork job took it): the job the VM
+		// was started for still waits on it. Send that job back to the
+		// queue before the VM goes, or it would wait on a dead runner.
+		if owner, err := q.GetJob(ctx, *inst.JobID); err == nil && owner.State == "runner_online" &&
+			owner.InstanceID != nil && *owner.InstanceID == inst.ID {
+			sc.move(ctx, owner.ID, jobMove{
+				From: "runner_online", To: "queued", Note: "its host runner was taken by a fork PR job and destroyed; requeued",
+				Set: func(q *dbgen.Queries) error { return q.ClearJobInstance(ctx, owner.ID) },
+			})
+			sc.wakeNow()
+		}
+	}
+	sc.reapInstance(inst, reason)
+	if inst.JobID != nil && *inst.JobID == job.ID {
+		now := time.Now()
+		if sc.move(ctx, job.ID, jobMove{
+			From: job.State, To: "completed", Note: reason, Event: reason,
+			Set: func(q *dbgen.Queries) error {
+				return q.SetJobConclusion(ctx, dbgen.SetJobConclusionParams{Conclusion: "", FinishedAt: &now, ID: job.ID})
+			},
+		}) {
+			go sc.teardown(job.ID, reason)
+		}
 	}
 }
 
@@ -259,6 +424,17 @@ func (sc *scheduler) jobInProgress(githubJobID int64, runnerName string, runnerI
 	now := time.Now()
 	setRunner := func(q *dbgen.Queries) error {
 		return q.SetJobRunner(ctx, dbgen.SetJobRunnerParams{RunnerName: runnerName, StartedAt: &now, ID: job.ID})
+	}
+	// Whatever the bookkeeping below does, check that no untrusted fork PR
+	// job is running on a host (forkLocked's safety net).
+	jobID := job.ID
+	defer func() { go sc.guardHostRunner(jobID, runnerName) }()
+	// A fork job whose run context is known locks its repo before any
+	// bookkeeping below can requeue a job onto a host.
+	if job.ForkFullName != "" {
+		if repo, err := q.GetRepo(ctx, job.RepoID); err == nil && untrustedFork(job, repo) {
+			sc.forkSeen(repo.ID)
+		}
 	}
 	// GitHub gives a JIT runner any queued job with its labels, not the
 	// one tiny-ci minted it for: with two jobs queued together (a matrix),
@@ -580,6 +756,7 @@ func (sc *scheduler) place() {
 	// Pick up backends rows that changed since the last tick (the API
 	// reloads on change; this covers everything else, including tests).
 	_ = sc.reloadBackends()
+	sc.withdrawLockedHostRunners(ctx)
 	jobs, err := q.ListJobsByState(ctx, []string{"queued", "waiting"})
 	if err != nil {
 		return
