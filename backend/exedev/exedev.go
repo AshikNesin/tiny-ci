@@ -35,6 +35,10 @@ type Backend struct {
 	base      string
 	client    *http.Client
 	pollEvery time.Duration
+	// startTimeout bounds the "start the runner" SSH request. It must
+	// return at once (the runner is detached); if it does not, whether
+	// the runner is up is checked instead of trusting the request.
+	startTimeout time.Duration
 }
 
 func New(opt Options) *Backend {
@@ -45,7 +49,10 @@ func New(opt Options) *Backend {
 	if opt.HTTP == nil {
 		opt.HTTP = &http.Client{Timeout: 10 * time.Minute}
 	}
-	return &Backend{token: opt.Token, base: strings.TrimRight(opt.BaseURL, "/"), client: opt.HTTP, pollEvery: 15 * time.Second}
+	return &Backend{
+		token: opt.Token, base: strings.TrimRight(opt.BaseURL, "/"), client: opt.HTTP,
+		pollEvery: 15 * time.Second, startTimeout: 60 * time.Second,
+	}
 }
 
 type ndjsonLine struct {
@@ -175,8 +182,17 @@ func newVMCommand(name string, cpu, memoryMB, diskGB int, image string) string {
 	return sb.String()
 }
 
+// startRunnerCommand starts the runner fully detached: stdin too comes
+// from /dev/null, so nothing the runner holds keeps the SSH exec stream
+// open. (With stdin inherited, exe.dev's stream stayed open as long as the
+// runner lived, the request hit the client timeout ten minutes into the
+// job, and Create then destroyed the VM under the running job.)
+//
+// It also lets the single-use VM overcommit memory (best effort): tools
+// such as oxlint reserve several GiB of address space per thread and
+// abort when the kernel's heuristic refuses the reservation.
 func startRunnerCommand(vmName, jitConfig string) string {
-	return fmt.Sprintf("ssh %s \"cd %s && setsid nohup ./run.sh --jitconfig %s >/tmp/tiny-ci-runner.log 2>&1 & echo started\"", vmName, runnerDir, jitConfig)
+	return fmt.Sprintf("ssh %s \"sudo -n sysctl -q -w vm.overcommit_memory=1 >/dev/null 2>&1; cd %s && setsid nohup ./run.sh --jitconfig %s </dev/null >/tmp/tiny-ci-runner.log 2>&1 & echo started\"", vmName, runnerDir, jitConfig)
 }
 func runnerAliveCommand(vmName string) string { return fmt.Sprintf("ssh %s pgrep -f run.sh", vmName) }
 func rmCommand(vmName string) string          { return "rm " + vmName }
@@ -274,11 +290,23 @@ func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instan
 			startErr = errors.New("VM not materialized yet")
 			continue
 		}
-		_, exit, err := b.exec(ctx, startRunnerCommand(spec.Name, spec.JITConfig))
+		startCtx, cancelStart := context.WithTimeout(ctx, b.startTimeout)
+		_, exit, err := b.exec(startCtx, startRunnerCommand(spec.Name, spec.JITConfig))
+		cancelStart()
 		if err == nil && exit == 0 {
 			started = true
 			startErr = nil
 			break
+		}
+		// A start request that errored or timed out may still have started
+		// the runner (and it may already be running a job): never destroy
+		// a VM without asking first.
+		if ctx.Err() == nil {
+			if _, aliveExit, aliveErr := b.exec(ctx, runnerAliveCommand(spec.Name)); aliveErr == nil && aliveExit == 0 {
+				started = true
+				startErr = nil
+				break
+			}
 		}
 		if err != nil {
 			startErr = err
