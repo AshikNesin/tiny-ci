@@ -774,6 +774,25 @@ func (q *Queries) MarkProfileBuilt(ctx context.Context, arg MarkProfileBuiltPara
 	return err
 }
 
+const releaseInstance = `-- name: ReleaseInstance :execrows
+UPDATE instances SET job_id = NULL WHERE id = ? AND job_id = ?
+`
+
+type ReleaseInstanceParams struct {
+	ID    int64  `json:"id"`
+	JobID *int64 `json:"job_id"`
+}
+
+// ReleaseInstance leaves a VM unowned, only while it still belongs to the
+// given job (an adoption that came first wins).
+func (q *Queries) ReleaseInstance(ctx context.Context, arg ReleaseInstanceParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, releaseInstance, arg.ID, arg.JobID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const setInstanceExit = `-- name: SetInstanceExit :exec
 UPDATE instances SET exit_code = ? WHERE id = ?
 `

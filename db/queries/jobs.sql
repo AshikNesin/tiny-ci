@@ -137,6 +137,11 @@ UPDATE instances SET external_id = ? WHERE id = ?;
 -- name: SetInstanceJob :exec
 UPDATE instances SET job_id = ? WHERE id = ?;
 
+-- ReleaseInstance leaves a VM unowned, only while it still belongs to the
+-- given job (an adoption that came first wins).
+-- name: ReleaseInstance :execrows
+UPDATE instances SET job_id = NULL WHERE id = ? AND job_id = ?;
+
 -- name: SetInstanceRunner :exec
 UPDATE instances SET runner_name = ? WHERE id = ?;
 

@@ -1030,6 +1030,21 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 		go sc.awaitExit(instanceID, inst.ExternalID, backendID)
 		return
 	}
+	if !jobOK && instOK > 0 {
+		// The job moved on (cancelled, completed) while the VM booted. Its
+		// runner is online and may already run another queued job whose
+		// in_progress has not arrived: destroying the VM now loses that
+		// job's runner mid-step ("lost communication"). Leave the VM
+		// unowned: adoptRunner gives it to the job its runner takes, and
+		// the reaper removes it if the runner stays idle (runnerIdle).
+		if n, err := q.ReleaseInstance(ctx, dbgen.ReleaseInstanceParams{ID: instanceID, JobID: &job.ID}); err == nil && n > 0 {
+			_ = q.InsertJobEvent(context.Background(), dbgen.InsertJobEventParams{JobID: job.ID, State: "released", Note: "VM came up after the job moved on; kept for the next job its runner takes"})
+		}
+		sc.clearBackendFailure(backendID)
+		sc.wakeNow()
+		go sc.awaitExit(instanceID, inst.ExternalID, backendID)
+		return
+	}
 	if !jobOK {
 		dctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		_ = be.Destroy(dctx, inst.ExternalID)
