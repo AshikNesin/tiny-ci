@@ -155,3 +155,58 @@ func TestRunnerExitBeforeJobRequeues(t *testing.T) {
 	}
 	t.Fatal("runner exit never requeued the job")
 }
+
+// A job cancelled while its VM boots leaves a runner that is online and may
+// already run another queued job. The VM must stay for that job, not be
+// destroyed under it.
+func TestVMBootedAfterCancelServesTheJobItsRunnerTook(t *testing.T) {
+	env := newTestEnv(t)
+	repo := env.seedRepo("acme/cancelled", "private", "", "main")
+	env.seedProfile("default", "either")
+	beID := env.seedFakeBackend("exe.dev", 1, fake.Options{RunSeconds: 120, BootDelay: time.Second})
+	env.seedRoute("", "private", "", []int64{beID}, 0)
+
+	const a, b = 5001, 5002
+	env.gh.addRun(a-1000, runContext{Event: "push", HeadBranch: "main", TargetFullName: repo.FullName})
+	env.gh.addRun(b-1000, runContext{Event: "push", HeadBranch: "main", TargetFullName: repo.FullName})
+	env.sendJob("queued", a, repo, []string{"tiny-ci"}, nil)
+	jobA := env.pollJob(a, "provisioning")
+	var vm dbgen.Instance
+	deadline := time.Now().Add(15 * time.Second)
+	for vm.ID == 0 && time.Now().Before(deadline) {
+		insts, _ := dbgen.New(env.DB).ListInstances(context.Background())
+		for _, inst := range insts {
+			if inst.JobID != nil && *inst.JobID == jobA.ID && inst.ExternalID != "" {
+				vm = inst
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if vm.ID == 0 {
+		t.Fatal("A's VM was never created")
+	}
+	env.sendJob("queued", b, repo, []string{"tiny-ci"}, nil)
+	env.pollJob(b, "waiting") // the one slot is A's
+	env.sendJob("completed", a, repo, []string{"tiny-ci"}, map[string]any{"conclusion": "cancelled"})
+	env.pollJob(a, "completed", "cleaned")
+	time.Sleep(1500 * time.Millisecond) // A's VM finishes booting
+
+	env.sendJob("in_progress", b, repo, []string{"tiny-ci"}, map[string]any{
+		"runner_name": vm.ExternalID, "runner_id": 77,
+	})
+	gotB := env.pollJob(b, "running")
+	if gotB.InstanceID == nil || *gotB.InstanceID != vm.ID {
+		t.Fatalf("B should run on A's VM: %+v", gotB)
+	}
+	time.Sleep(500 * time.Millisecond)
+	live, err := env.Server.scheduler.backendFor(beID).List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range live {
+		if l.ExternalID == vm.ExternalID {
+			return
+		}
+	}
+	t.Fatalf("the VM B runs on (%s) was destroyed; live VMs: %+v", vm.ExternalID, live)
+}

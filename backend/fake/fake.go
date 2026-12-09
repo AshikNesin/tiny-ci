@@ -21,6 +21,8 @@ type Options struct {
 	RunSeconds     int
 	CreateFailures int
 	Slots          int
+	// BootDelay holds Create back, as a VM that is still booting.
+	BootDelay time.Duration
 }
 
 type fakeVM struct {
@@ -75,6 +77,9 @@ func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instan
 	vm := &fakeVM{id: spec.Name, started: time.Now(), done: make(chan struct{})}
 	b.vms[spec.Name] = vm
 	b.mu.Unlock()
+	if b.opt.BootDelay > 0 {
+		time.Sleep(b.opt.BootDelay)
+	}
 
 	go func() {
 		timer := time.After(time.Duration(secs * float64(time.Second)))
