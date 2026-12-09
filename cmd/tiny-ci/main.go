@@ -133,7 +133,7 @@ func cmdAgent(args []string) error {
 	fs := flag.NewFlagSet("agent", flag.ExitOnError)
 	configPath := fs.String("config", agent.DefaultConfigPath(), "agent config path")
 	fake := fs.Bool("fake", false, "use fake VMs (development)")
-	slots := fs.Int("slots", 2, "concurrent VM slots on this machine")
+	slots := fs.Int("slots", 0, "concurrent VM slots on this machine (default: agent.json, else 2)")
 	vmTool := fs.String("vm-tool", envOr("TINY_CI_VM_TOOL", ""), "auto, container or orbstack (default: agent.json, then auto)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -142,7 +142,9 @@ func cmdAgent(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *slots > 0 {
+	// Only an explicit --slots overrides agent.json: the launchd service
+	// passes none, so the file is where a Mac's slot count is set.
+	if flagSet(fs, "slots") && *slots > 0 {
 		cfg.Slots = *slots
 	}
 	if *fake {

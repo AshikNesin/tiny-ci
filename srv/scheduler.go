@@ -723,9 +723,12 @@ func (sc *scheduler) loadBackendSnapshots(ctx context.Context, occupied map[int6
 	}
 	out := make(map[int64]backendSnapshot, len(rows))
 	for _, row := range rows {
+		// The host's slots (set on the Hosts page) are the limit; an
+		// agent's own count (agent.json) can only lower it, so a Mac is
+		// never sent more VMs than its owner configured on the machine.
 		slots := int(row.Slots)
 		if row.Kind == "agent" && agentOnline(row.ID) {
-			if hubSlots, _, _, _ := sc.hub.AgentSnapshot(row.ID); hubSlots > 0 {
+			if hubSlots, _, _, _ := sc.hub.AgentSnapshot(row.ID); hubSlots > 0 && hubSlots < slots {
 				slots = hubSlots
 			}
 		}

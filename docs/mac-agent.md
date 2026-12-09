@@ -33,6 +33,20 @@ OrbStack when only OrbStack is. To pin one, set `"vm_tool"` in
 `tiny-ci agent --vm-tool orbstack` and `TINY_CI_VM_TOOL=orbstack` do the
 same for a foreground run.
 
+## Slots
+
+How many job VMs run at once on a Mac is the lower of two numbers:
+
+- **The host's slots**, set on the Hosts page in the dashboard.
+- **The agent's own `"slots"`** in `~/.config/tiny-ci/agent.json` (2 after
+  `tiny-ci join`). It is the machine-side ceiling, so the dashboard can never
+  send a Mac more VMs than its owner allowed on the machine.
+
+To run more jobs at once, raise both: edit `"slots"` in `agent.json`, restart
+the service (`launchctl kickstart -k gui/$(id -u)/dev.tinyci.agent`),
+then set the host's slots on the Hosts page. `tiny-ci agent --slots N` overrides
+the file for a foreground run.
+
 What to know about OrbStack:
 
 - **Weaker isolation between jobs.** A job is separated from macOS by
