@@ -70,6 +70,52 @@ func TestCommands(t *testing.T) {
 	if got := startRunnerCommand("tci-7", "QUJD"); !strings.Contains(got, "setsid nohup") || !strings.Contains(got, ">/tmp/tiny-ci-runner.log") {
 		t.Fatal(got)
 	}
+	// Fully detached: an inherited stdin kept exe.dev's stream open for the
+	// runner's whole life.
+	if got := startRunnerCommand("tci-7", "QUJD"); !strings.Contains(got, "</dev/null") {
+		t.Fatalf("runner stdin must come from /dev/null: %s", got)
+	}
+}
+
+// A start request whose stream never ends (the runner holding it open)
+// must not make Create destroy a VM whose runner is up and maybe running a
+// job: it checks the runner instead. This was the "killed ten minutes into
+// the job" failure, reported as "reading SSH stream: context deadline exceeded".
+func TestCreateKeepsVMWhenStartStreamHangs(t *testing.T) {
+	f := newFake(t, func(cmd string, w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(cmd, "new "):
+			send(w, `{"vm_name":"tci-1"}`)
+		case cmd == "ls tci-1":
+			send(w, `{"vms":[{"vm_name":"tci-1","status":"running","tags":["tiny-ci"]}]}`)
+		case strings.Contains(cmd, "run.sh --jitconfig"):
+			send(w, "{\"stdout\":\"c3RhcnRlZAo=\"}\n") // "started", then no exit event
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case strings.Contains(cmd, "pgrep -f run.sh"):
+			send(w, "{\"stdout\":\"NDIK\"}\n{\"exit_code\":0}\n")
+		case strings.HasPrefix(cmd, "rm "):
+			t.Error("Create destroyed a VM whose runner is alive")
+			send(w, `{"vm_name":"tci-1"}`)
+		default:
+			http.Error(w, "unknown", 422)
+		}
+	})
+	b := testBackend(f)
+	b.startTimeout = 100 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.Create(context.Background(), backend.Spec{Name: "tci-1", JITConfig: "QUJD", Image: "ubuntu:22.04"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Create waited on the start stream instead of checking the runner")
+	}
 }
 func TestOrdinaryJSONAndLifecycle(t *testing.T) {
 	f := newFake(t, func(cmd string, w http.ResponseWriter, r *http.Request) {
