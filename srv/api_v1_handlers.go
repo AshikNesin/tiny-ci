@@ -947,12 +947,11 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	allowHost := rp.AllowHost
 	if in.AllowHost != nil {
 		if *in.AllowHost {
-			allowHost = 1
+			rp.AllowHost = 1
 		} else {
-			allowHost = 0
+			rp.AllowHost = 0
 		}
 	}
 	if in.CacheWriteBranches != nil {
@@ -967,7 +966,7 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 		rp.ConcurrencyLimit = *in.ConcurrencyLimit
 	}
 	if err := q.UpdateRepoSettings(r.Context(), dbgen.UpdateRepoSettingsParams{
-		ForkPolicy: rp.ForkPolicy, AllowHost: allowHost,
+		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost,
 		CacheWriteBranches: rp.CacheWriteBranches, AllowedProfiles: rp.AllowedProfiles,
 		ConcurrencyLimit: rp.ConcurrencyLimit, ID: rp.ID,
 	}); err != nil {
