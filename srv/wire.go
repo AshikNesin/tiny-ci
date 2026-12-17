@@ -276,7 +276,10 @@ type repoRow struct {
 	// ForkSeenAt: when the first fork PR job was seen; with a fork policy
 	// other than "allow", the repo is then kept off hosts (forkLocked).
 	ForkSeenAt *time.Time `json:"forkSeenAt"`
-	UpdatedAt  time.Time  `json:"updatedAt"`
+	// HostRouteWarning: set when the repo may run on the Mac (host switch
+	// on, not fork-locked) but no routing rule would ever send it there.
+	HostRouteWarning string    `json:"hostRouteWarning"`
+	UpdatedAt        time.Time `json:"updatedAt"`
 }
 
 func toRepoRow(rp dbgen.Repo) repoRow {

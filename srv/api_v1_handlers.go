@@ -908,11 +908,55 @@ func (s *Server) handleV1Repos(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
+	hr := s.loadHostRouting(r.Context())
 	out := make([]repoRow, 0, len(rows))
 	for _, rp := range rows {
-		out = append(out, toRepoRow(rp))
+		out = append(out, hr.repoRow(rp))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"repos": out})
+}
+
+// hostRouting is what the Repositories page needs to tell whether a repo
+// allowed on the Mac can actually reach it (hostRouteWarning).
+type hostRouting struct {
+	rules    []routeRule
+	hosts    map[int64]bool
+	profiles []string
+}
+
+func (s *Server) loadHostRouting(ctx context.Context) hostRouting {
+	hr := hostRouting{rules: s.scheduler.loadRoutes(ctx), hosts: map[int64]bool{}}
+	q := dbgen.New(s.DB)
+	if rows, err := q.ListBackends(ctx); err == nil {
+		for _, b := range rows {
+			if b.Kind == "agent" {
+				hr.hosts[b.ID] = true
+			}
+		}
+	}
+	if rows, err := q.ListProfiles(ctx); err == nil {
+		for _, p := range rows {
+			hr.profiles = append(hr.profiles, p.Name)
+		}
+	}
+	return hr
+}
+
+// repoRow is toRepoRow plus the host-route warning. Private repos may use
+// a host without the switch, but leaving them on exe.dev is ordinary
+// config; only a switch that is on and has no effect is worth a warning.
+// A fork-locked repo already says why it is kept off the Mac.
+func (hr hostRouting) repoRow(rp dbgen.Repo) repoRow {
+	row := toRepoRow(rp)
+	if rp.AllowHost == 0 || forkLocked(rp) || len(hr.hosts) == 0 {
+		return row
+	}
+	profiles := row.AllowedProfiles
+	if len(profiles) == 0 {
+		profiles = hr.profiles
+	}
+	row.HostRouteWarning = hostRouteWarning(rp.FullName, rp.Visibility, profiles, hr.rules, hr.hosts)
+	return row
 }
 
 func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
@@ -975,7 +1019,7 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r.Context(), "admin", "repo.update", rp.FullName)
 	s.scheduler.wakeNow()
-	writeJSON(w, http.StatusOK, toRepoRow(rp))
+	writeJSON(w, http.StatusOK, s.loadHostRouting(r.Context()).repoRow(rp))
 }
 
 // ---- github status ----

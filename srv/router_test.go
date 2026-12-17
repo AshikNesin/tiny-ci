@@ -282,3 +282,37 @@ func TestRepoMatches(t *testing.T) {
 		}
 	}
 }
+
+// A repo whose host switch is on still needs a rule that reaches a host:
+// the first matching rule decides, whatever the switch says.
+func TestHostRouteWarning(t *testing.T) {
+	const mac, exe = 1, 2
+	hosts := map[int64]bool{mac: true}
+	publicToExe := routeRule{ID: 10, Position: 1, MatchVisibility: "public", Backends: []routeBackend{{BackendID: exe}}}
+	anyToMac := routeRule{ID: 11, Position: 2, Backends: []routeBackend{{BackendID: mac}, {BackendID: exe}}}
+	repoToMac := routeRule{ID: 12, Position: 0, MatchRepo: "acme/site", Backends: []routeBackend{{BackendID: mac}}}
+	largeToExe := routeRule{ID: 13, Position: 0, MatchProfile: "large", Backends: []routeBackend{{BackendID: exe}}}
+
+	cases := []struct {
+		name     string
+		repo     string
+		vis      string
+		profiles []string
+		rules    []routeRule
+		want     string // substring; "" = no warning
+	}{
+		{"public rule shadows the Mac rule", "acme/other", "public", []string{"default"}, []routeRule{publicToExe, anyToMac}, "Router rule 1 matches first"},
+		{"repo rule above the public rule", "acme/site", "public", []string{"default"}, []routeRule{repoToMac, publicToExe, anyToMac}, ""},
+		{"private repo reaches the Mac", "acme/other", "private", []string{"default"}, []routeRule{publicToExe, anyToMac}, ""},
+		{"one profile is enough", "acme/other", "private", []string{"default", "large"}, []routeRule{largeToExe, anyToMac}, ""},
+		{"every profile blocked", "acme/other", "private", []string{"large"}, []routeRule{largeToExe, anyToMac}, "Router rule 0 matches first"},
+		{"no rule matches", "acme/other", "public", nil, []routeRule{repoToMac}, "no Router rule matches"},
+		{"no profiles defined", "acme/other", "public", nil, []routeRule{publicToExe}, "Router rule 1 matches first"},
+	}
+	for _, c := range cases {
+		got := hostRouteWarning(c.repo, c.vis, c.profiles, c.rules, hosts)
+		if c.want == "" && got != "" || c.want != "" && !strings.Contains(got, c.want) {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}

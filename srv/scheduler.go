@@ -870,7 +870,7 @@ func (sc *scheduler) loadRoutes(ctx context.Context) []routeRule {
 	out := make([]routeRule, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, routeRule{
-			ID: r.ID, MatchRepo: r.MatchRepo, MatchVisibility: r.MatchVisibility,
+			ID: r.ID, Position: int(r.Position), MatchRepo: r.MatchRepo, MatchVisibility: r.MatchVisibility,
 			MatchProfile: r.MatchProfile, Backends: parseRouteBackends(r.BackendsJson),
 			OverflowWaitSeconds: int(r.OverflowWaitSeconds),
 		})
