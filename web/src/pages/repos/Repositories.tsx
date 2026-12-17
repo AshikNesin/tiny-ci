@@ -216,6 +216,15 @@ function RepoRow({ repo }: { repo: RepoRow }) {
           >
             runs fork PRs: kept off the Mac
           </Text>
+        ) : repo.hostRouteWarning && draft.allowHost ? (
+          <Text
+            variant="meta"
+            tone="warning"
+            className="mt-1 block max-w-64 whitespace-normal"
+            title={`The first routing rule that matches a job decides where it runs; this switch only makes the Mac eligible.`}
+          >
+            {repo.hostRouteWarning}
+          </Text>
         ) : null}
       </TableCell>
       <TableCell>

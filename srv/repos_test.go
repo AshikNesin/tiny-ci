@@ -3,6 +3,7 @@ package srv
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
@@ -68,5 +69,35 @@ func TestUpsertRepoForkPolicy(t *testing.T) {
 	upsert(1, "private")
 	if p := policy(1); p != "allow" {
 		t.Fatalf("a resync overwrote the admin's fork policy: %q", p)
+	}
+}
+
+// The PATCH response is the saved row: turning the host switch on must
+// come back on, not as the value from before the save.
+func TestUpdateRepoReturnsSavedHostSwitch(t *testing.T) {
+	env, c := newAuthEnv(t)
+	ctx := context.Background()
+	q := dbgen.New(env.DB)
+	if _, err := q.UpsertInstallation(ctx, dbgen.UpsertInstallationParams{ID: 7, AccountLogin: "acme", AccountType: "Organization"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertRepo(ctx, q, 7, githubRepo{ID: 77, FullName: "acme/public-repo", Visibility: "public"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []bool{true, false} {
+		rec := c.do("PATCH", "/api/v1/repos/77", map[string]any{"allowHost": want}, nil)
+		if rec.Code != 200 {
+			t.Fatalf("patch: %d %s", rec.Code, rec.Body)
+		}
+		if got := strings.Contains(rec.Body.String(), fmt.Sprintf(`"allowHost":%t`, want)); !got {
+			t.Fatalf("response does not say allowHost=%t: %s", want, rec.Body)
+		}
+		r, err := q.GetRepo(ctx, 77)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (r.AllowHost != 0) != want {
+			t.Fatalf("db allow_host = %d, want %t", r.AllowHost, want)
+		}
 	}
 }

@@ -9,13 +9,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
 
 // routeRule is one ordered rule: the first match wins.
 type routeRule struct {
-	ID        int64
+	ID int64
+	// Position is the rule's place in the list, as the Router page shows it.
+	Position  int
 	MatchRepo string // exact "owner/name", glob "owner/*", "" = any
 	// MatchVisibility: "public", "private" or "" (any).
 	MatchVisibility string
@@ -269,4 +272,45 @@ func parseRouteBackends(raw string) []routeBackend {
 	}
 	_ = json.Unmarshal([]byte(raw), &out)
 	return out
+}
+
+// hostRouteWarning: for a repo whose jobs may run on a host (agent
+// backend), why no routing rule would ever send them there; "" when at
+// least one of its profiles reaches a rule that lists a host. The repo's
+// host switch alone does not move it: the first matching rule decides, so
+// a rule such as "public → exe.dev only" above the Mac rule wins.
+// profiles are the profile names its jobs may use; hosts the agent
+// backends' IDs.
+func hostRouteWarning(fullName, visibility string, profiles []string, rules []routeRule, hosts map[int64]bool) string {
+	if len(profiles) == 0 {
+		profiles = []string{""}
+	}
+	var blocking []int
+	for _, p := range profiles {
+		rule := matchRule(jobForRoute{RepoFullName: fullName, Visibility: visibility, Profile: p}, rules)
+		if rule == nil {
+			continue
+		}
+		for _, rb := range rule.Backends {
+			if hosts[rb.BackendID] {
+				return ""
+			}
+		}
+		if !slices.Contains(blocking, rule.Position) {
+			blocking = append(blocking, rule.Position)
+		}
+	}
+	if len(blocking) == 0 {
+		return "no Router rule matches this repo, so its jobs never run"
+	}
+	slices.Sort(blocking)
+	names := make([]string, len(blocking))
+	for i, pos := range blocking {
+		names[i] = fmt.Sprintf("%d", pos)
+	}
+	which := "rule " + names[0] + " matches first and has"
+	if len(names) > 1 {
+		which = "rules " + strings.Join(names, ", ") + " match first and have"
+	}
+	return fmt.Sprintf("Router %s no Mac: add a rule for %s above it", which, fullName)
 }

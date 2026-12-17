@@ -185,6 +185,8 @@ export interface RepoRow {
   defaultBranch: string;
   /** First fork PR job seen; unless forkPolicy is "allow", the repo is kept off the Mac. */
   forkSeenAt: string | null;
+  /** Host switch on, but no routing rule would send this repo to the Mac ('' when fine). */
+  hostRouteWarning: string;
   updatedAt: string;
 }
 
