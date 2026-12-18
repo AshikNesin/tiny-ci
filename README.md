@@ -27,12 +27,15 @@ jobs:
 | Job state machine with SQLite persistence, restart recovery | ✅ |
 | Router: ordered rules, overflow wait, per-rule slots, arch, spend caps | ✅ |
 | exe.dev backend client (create/start/destroy/list by tag) | ✅ code, ⏳ needs the spike |
-| Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ✅ OrbStack, ⏳ `container` CLI needs a Mac |
+| Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ✅ OrbStack (running real jobs on a Mac mini), ⏳ `container` CLI needs macOS 26 |
+| Mac image handling: pull before start, daily refresh, arch pick (Rosetta for amd64-only), exit reasons in job notes | ✅ |
+| Runner image kept current: weekly rebuild on the latest `actions/runner`, checksum-verified | ✅ ([docs/runner-images.md](docs/runner-images.md)) |
 | Fork PR policy, cache trust rule, public-repo placement (SEC-1) | ✅ |
 | Dashboard: Jobs / Router / Hosts / Profiles / Caches / Repositories | ✅ |
 | Missed-webhook redelivery (GH-4), installation/repo resync | ✅ |
-| Warm-image builds, cache data plane (APFS clones / S3 archives) | 🚧 phase 3 (PRD milestones) |
-| Real GitHub / exe.dev / macOS end-to-end | 🚧 phase-0 spike (see "What is not verified") |
+| Per-profile warm-image builds from the dashboard, cache data plane (APFS clones / S3 archives) | 🚧 phase 3 (PRD milestones) |
+| Real GitHub → Mac mini (OrbStack) end-to-end | ✅ verified with real repositories |
+| Real exe.dev / Apple `container` end-to-end | 🚧 phase-0 spike (see "What is not verified") |
 
 Everything in the ✅ rows is covered by tests that drive the real
 pipeline — webhooks in, VMs created and destroyed — with a fake GitHub, a
@@ -83,11 +86,23 @@ temp dir unless you pass `-db`.
    ```
 
    See [docs/mac-agent.md](docs/mac-agent.md) for the launchd service,
-   starting after a reboot, logs and uninstalling.
+   starting after a reboot, logs, upgrades and uninstalling.
 
 4. **Set the route** — the Router page. The PRD §3 defaults are seeded:
    public repos → exe.dev, private repos → Mac first with overflow to
-   exe.dev after 60 s.
+   exe.dev after 60 s. To run a **public** repo on the Mac, turn on its
+   "On Mac" switch and add a rule for it above the public → exe.dev one.
+   Keep its fork policy on Refuse or Sandbox: see
+   [Public repositories on the Mac](docs/mac-agent.md#public-repositories-on-the-mac).
+
+## Docs
+
+| | |
+|---|---|
+| [docs/mac-agent.md](docs/mac-agent.md) | Installing and running the Mac agent: launchd, PATH and Docker credentials, logs, upgrades, public repos and fork PRs, known limits |
+| [docs/runner-images.md](docs/runner-images.md) | Which image a job runs, arch selection and Rosetta, image pulls, the weekly `actions/runner` rebuild, rebuilding by hand |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Runbook: "runner exited before taking the job", "provision failed", unhealthy hosts, stuck queued runs, blocked image builds |
+| [docs/development.md](docs/development.md) | Code layout, the wire contract, demo mode |
 
 ## Development
 
@@ -108,9 +123,12 @@ for the code layout, the wire contract and the demo mode.
   the spike confirms them against the real service.
 - **Apple `container`**: boot time, flags and cache mounting on a real
   Mac. The agent's darwin VM manager is written but needs macOS 26 +
-  Apple silicon to run.
-- **GitHub**: JIT runner latency in practice. The fake GitHub used in
-  tests implements the endpoints tiny-ci calls.
+  Apple silicon to run. (The **OrbStack** path is verified: a Mac mini
+  runs real GitHub jobs through it, with JIT runners, image pulls and
+  Rosetta emulation.)
+- **GitHub**: JIT runner latency at scale. The Mac path has proven that
+  the JIT flow works against real GitHub. The fake GitHub used in tests
+  implements the endpoints tiny-ci calls.
 
 Everything above this section is integration-tested with fakes;
 everything in it needs an afternoon with the real services.
