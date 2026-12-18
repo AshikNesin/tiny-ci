@@ -1116,7 +1116,7 @@ func (sc *scheduler) awaitExit(instanceID int64, externalID string, backendID in
 		if sc.ctx.Err() != nil {
 			return
 		}
-		_, err := be.Wait(sc.ctx, externalID)
+		st, err := be.Wait(sc.ctx, externalID)
 		ctx := context.Background()
 		q := dbgen.New(sc.s.DB)
 		inst, ierr := q.GetInstance(ctx, instanceID)
@@ -1135,6 +1135,9 @@ func (sc *scheduler) awaitExit(instanceID int64, externalID string, backendID in
 			}
 			continue
 		}
+		code := int64(st.Code)
+		_ = q.SetInstanceExit(ctx, dbgen.SetInstanceExitParams{ExitCode: &code, ID: instanceID})
+		why := exitReason(st)
 		if inst.JobID == nil {
 			_ = q.MarkInstanceDestroyed(ctx, dbgen.MarkInstanceDestroyedParams{DestroyedAt: timePtrNow(), ID: instanceID})
 			return
@@ -1152,7 +1155,7 @@ func (sc *scheduler) awaitExit(instanceID int64, externalID string, backendID in
 			// so completing it here would strand it. Give it a new VM.
 			_ = q.MarkInstanceDestroyed(ctx, dbgen.MarkInstanceDestroyedParams{DestroyedAt: timePtrNow(), ID: instanceID})
 			if sc.move(ctx, job.ID, jobMove{
-				From: job.State, To: "queued", Note: "runner exited before taking the job; requeued",
+				From: job.State, To: "queued", Note: "runner exited before taking the job" + why + "; requeued",
 				Set: func(q *dbgen.Queries) error {
 					if err := q.SetJobAttempts(ctx, dbgen.SetJobAttemptsParams{Attempts: job.Attempts + 1, ID: job.ID}); err != nil {
 						return err
@@ -1170,12 +1173,12 @@ func (sc *scheduler) awaitExit(instanceID int64, externalID string, backendID in
 		// The runner died before GitHub reported completion.
 		now := time.Now()
 		if sc.move(ctx, job.ID, jobMove{
-			From: job.State, To: "completed", Event: "runner exited before completion was reported",
+			From: job.State, To: "completed", Event: "runner exited before completion was reported" + why,
 			Set: func(q *dbgen.Queries) error {
 				return q.SetJobConclusion(ctx, dbgen.SetJobConclusionParams{Conclusion: "", FinishedAt: &now, ID: job.ID})
 			},
 		}) {
-			go sc.teardown(jobID, "runner exited")
+			go sc.teardown(jobID, "runner exited"+why)
 		} else {
 			// The webhook completed it meanwhile and tears down; make sure
 			// this instance is not left marked live.
@@ -1183,6 +1186,18 @@ func (sc *scheduler) awaitExit(instanceID int64, externalID string, backendID in
 		}
 		return
 	}
+}
+
+// exitReason renders how a runner ended for a job note: " (exit 1: <the
+// runner's last output lines>)", or "" when there is nothing to say.
+func exitReason(st backend.ExitStatus) string {
+	switch {
+	case st.Err != "":
+		return fmt.Sprintf(" (exit %d: %s)", st.Code, st.Err)
+	case st.Code != 0:
+		return fmt.Sprintf(" (exit %d)", st.Code)
+	}
+	return ""
 }
 
 // provisionFailed: health tracking (RT-2) and requeue with backoff.

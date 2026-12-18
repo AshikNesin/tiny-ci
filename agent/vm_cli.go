@@ -9,10 +9,13 @@ package agent
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,9 +26,31 @@ import (
 // needs shell quoting.
 const jitEnvVar = "TINYCI_JIT_CONFIG"
 
-// runnerCommand starts the ephemeral runner inside the image.
-var runnerCommand = []string{"/bin/sh", "-c", `cd /home/runner/actions-runner 2>/dev/null || cd /home/runner;
-exec ./run.sh --jitconfig "$` + jitEnvVar + `"`}
+// runnerDirs are where images keep actions/runner: GitHub's
+// actions-runner image uses /home/runner, tiny-ci's own runner image
+// (.github/runner-image.Dockerfile, shared with exe.dev) uses
+// /home/exedev/actions-runner.
+var runnerDirs = []string{"/home/runner/actions-runner", "/home/runner", "/home/exedev/actions-runner", "/actions-runner"}
+
+// runnerCommand starts the ephemeral runner inside the image. An image
+// without a runner fails with a line that names the problem, which
+// becomes the job's exit reason (see outputTail).
+var runnerCommand = []string{"/bin/sh", "-c", `for d in ` + strings.Join(runnerDirs, " ") + `; do
+  if [ -x "$d/run.sh" ]; then cd "$d" && exec ./run.sh --jitconfig "$` + jitEnvVar + `"; fi
+done
+echo "tiny-ci: no actions/runner (run.sh) in this image; looked in ` + strings.Join(runnerDirs, ", ") + `" >&2
+exit 127`}
+
+// pullWait is how long Create waits for a missing image before it gives
+// up on this attempt. It stays under the control plane's create timeout
+// (backend/remote, 3 min) so the failure arrives with its reason; the
+// pull itself carries on, and a later attempt finds the image.
+var pullWait = 2 * time.Minute
+
+// refreshEvery is how often a present image is pulled again, in the
+// background, so a rebuilt tag (the weekly runner-image build that keeps
+// actions/runner current) reaches the Mac.
+const refreshEvery = 24 * time.Hour
 
 const defaultRunnerImage = "ghcr.io/actions/actions-runner:latest"
 
@@ -35,8 +60,9 @@ type cliTool struct {
 	bin  string // absolute path: launchd gives the agent a minimal PATH
 	// runArgs builds the `run` invocation and any extra environment for
 	// the CLI process itself. envFile is set when the tool takes the job's
-	// secrets from a file (see envFile below).
-	runArgs func(spec backend.Spec, envFile string) (args, env []string)
+	// secrets from a file (see envFile below). platform ("linux/amd64"),
+	// when set, is the image variant ensureImage chose.
+	runArgs func(spec backend.Spec, envFile, platform string) (args, env []string)
 	// envFile: the tool reads the JIT config from a private file
 	// (--env-file) because it cannot inherit it from its own environment.
 	// The file lives in a 0700 directory and is removed when the VM ends.
@@ -45,6 +71,12 @@ type cliTool struct {
 	list func(ctx context.Context) ([]string, error)
 	// rmArgs builds the invocation that force-removes one VM.
 	rmArgs func(id string) []string
+	// inspectArgs and pullArgs, when set, make Create fetch a missing
+	// image itself before it starts the VM, so a failed pull fails Create
+	// with the tool's error instead of looking like a runner that came
+	// online and quit. inspect prints the local image's "os/arch".
+	inspectArgs func(image string) []string
+	pullArgs    func(image, platform string) []string
 	// health reports "ok" | "missing" | "broken".
 	health func() string
 	// ownedOnly makes Destroy refuse ids that list does not return. Set
@@ -57,7 +89,10 @@ type cliManager struct {
 
 	mu      sync.Mutex
 	procs   map[string]*exec.Cmd
-	secrets map[string]string // VM name → its env-file directory
+	secrets map[string]string        // VM name → its env-file directory
+	tails   map[string]*outputTail   // VM name → the end of its output
+	pulls   map[string]*pullInFlight // image → its running pull
+	pulled  map[string]time.Time     // image → when this process last pulled it
 
 	healthMu sync.Mutex
 	healthAt time.Time
@@ -65,7 +100,10 @@ type cliManager struct {
 }
 
 func newCLIManager(tool cliTool) *cliManager {
-	return &cliManager{tool: tool, procs: map[string]*exec.Cmd{}, secrets: map[string]string{}}
+	return &cliManager{
+		tool: tool, procs: map[string]*exec.Cmd{}, secrets: map[string]string{},
+		tails: map[string]*outputTail{}, pulls: map[string]*pullInFlight{}, pulled: map[string]time.Time{},
+	}
 }
 
 // Tool is asked on every ping, so the answer is cached briefly.
@@ -85,6 +123,10 @@ func (m *cliManager) Create(ctx context.Context, spec backend.Spec) error {
 	if spec.Name == "" {
 		return fmt.Errorf("no VM name in spec")
 	}
+	platform, err := m.ensureImage(ctx, imageOrDefault(spec.Image), spec.Arch)
+	if err != nil {
+		return fmt.Errorf("%s: %w", m.tool.name, err)
+	}
 	var envFile string
 	if m.tool.envFile {
 		dir, err := writeSecretEnv(spec.JITConfig)
@@ -96,12 +138,15 @@ func (m *cliManager) Create(ctx context.Context, spec backend.Spec) error {
 		m.secrets[spec.Name] = dir
 		m.mu.Unlock()
 	}
-	args, env := m.tool.runArgs(spec, envFile)
+	args, env := m.tool.runArgs(spec, envFile, platform)
 	cmd := exec.Command(m.tool.bin, args...)
-	cmd.Env = append(os.Environ(), env...)
-	// The tool's own output goes to the agent log, line by line.
-	out := slog.NewLogLogger(slog.Default().Handler().WithAttrs(
+	cmd.Env = append(toolEnv(m.tool.bin), env...)
+	// The tool's own output goes to the agent log, line by line, and its
+	// last lines are kept as the exit reason.
+	logw := slog.NewLogLogger(slog.Default().Handler().WithAttrs(
 		[]slog.Attr{slog.String("vm", spec.Name)}), slog.LevelInfo).Writer()
+	tail := &outputTail{}
+	out := io.MultiWriter(logw, tail)
 	cmd.Stdout = out
 	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
@@ -110,6 +155,7 @@ func (m *cliManager) Create(ctx context.Context, spec backend.Spec) error {
 	}
 	m.mu.Lock()
 	m.procs[spec.Name] = cmd
+	m.tails[spec.Name] = tail
 	m.mu.Unlock()
 	return nil
 }
@@ -127,11 +173,16 @@ func (m *cliManager) Wait(ctx context.Context, externalID string) (backend.ExitS
 	case err := <-waitCh:
 		m.mu.Lock()
 		delete(m.procs, externalID)
+		tail := m.tails[externalID]
+		delete(m.tails, externalID)
 		m.mu.Unlock()
 		m.removeSecrets(externalID)
 		st := backend.ExitStatus{}
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			st.Code = exitErr.ExitCode()
+		}
+		if tail != nil {
+			st.Err = tail.String()
 		}
 		return st, nil
 	case <-ctx.Done():
@@ -216,4 +267,203 @@ func imageOrDefault(image string) string {
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// toolEnv is the environment the container CLI runs in. launchd starts the
+// agent with PATH=/usr/bin:/bin:/usr/sbin:/sbin, where docker cannot find
+// the credential helper its config names ("credsStore": "osxkeychain"),
+// and then fails every pull, even of a public image, with
+// `exec: "docker-credential-osxkeychain": executable file not found`.
+// The CLI's own directory (OrbStack ships its helpers beside docker) and
+// the usual install locations go first.
+func toolEnv(bin string) []string {
+	dirs := []string{filepath.Dir(bin), "/usr/local/bin", "/opt/homebrew/bin"}
+	env := os.Environ()
+	path := os.Getenv("PATH")
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if !contains(filepath.SplitList(path), dirs[i]) {
+			path = dirs[i] + string(os.PathListSeparator) + path
+		}
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "PATH=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "PATH="+strings.TrimSuffix(path, string(os.PathListSeparator)))
+}
+
+// pullInFlight is one image pull that Creates of that image share.
+type pullInFlight struct {
+	done chan struct{}
+	err  error
+}
+
+// ensureImage makes sure image is present before a VM starts from it, and
+// returns the platform to run it as. The profile's arch picks the variant;
+// for "either", the machine's own arch is preferred and the other one,
+// emulated (OrbStack runs amd64 under Rosetta), is used when the image has
+// no native variant: tiny-ci's runner image is amd64 only. A pull that
+// outlasts pullWait keeps going in the background. A present image is used
+// as is, and refreshed in the background once a day.
+func (m *cliManager) ensureImage(ctx context.Context, image, arch string) (string, error) {
+	if m.tool.inspectArgs == nil || m.tool.pullArgs == nil {
+		return "", nil // the tool's run pulls by itself
+	}
+	want := archPlatform(arch)
+	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	out, err := exec.CommandContext(ictx, m.tool.bin, m.tool.inspectArgs(image)...).Output()
+	cancel()
+	if have := strings.TrimSpace(string(out)); err == nil && have != "" && (want == "" || have == want) {
+		m.mu.Lock()
+		if time.Since(m.pulled[image+"@"+have]) > refreshEvery {
+			m.startPull(image, have)
+		}
+		m.mu.Unlock()
+		return have, nil
+	}
+	deadline := time.Now().Add(pullWait)
+	err = m.awaitPull(ctx, image, want, deadline)
+	if err != nil && want == "" && strings.Contains(err.Error(), "no matching manifest") {
+		other := otherPlatform()
+		slog.Info("agent: image has no native variant; running it emulated", "image", image, "platform", other)
+		if err = m.awaitPull(ctx, image, other, deadline); err == nil {
+			return other, nil
+		}
+	}
+	return want, err
+}
+
+// awaitPull starts or joins a pull and waits for it until deadline.
+func (m *cliManager) awaitPull(ctx context.Context, image, platform string, deadline time.Time) error {
+	m.mu.Lock()
+	p := m.startPull(image, platform)
+	m.mu.Unlock()
+	select {
+	case <-p.done:
+		return p.err
+	case <-time.After(time.Until(deadline)):
+		return fmt.Errorf("image %s is still downloading; a later attempt will use it", image)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// startPull starts a pull of image (as platform, "" for the default)
+// unless one is running; m.mu is held.
+func (m *cliManager) startPull(image, platform string) *pullInFlight {
+	key := image + "@" + platform
+	p := m.pulls[key]
+	if p == nil {
+		p = &pullInFlight{done: make(chan struct{})}
+		m.pulls[key] = p
+		m.pulled[key] = time.Now() // an attempt counts: no retry storm
+		go m.pull(key, image, platform, p)
+	}
+	return p
+}
+
+// archPlatform maps a profile arch to an image platform ("" for either).
+func archPlatform(arch string) string {
+	switch arch {
+	case "amd64", "arm64":
+		return "linux/" + arch
+	}
+	return ""
+}
+
+// otherPlatform is the non-native Linux platform for this machine.
+func otherPlatform() string {
+	if runtime.GOARCH == "arm64" {
+		return "linux/amd64"
+	}
+	return "linux/arm64"
+}
+
+func (m *cliManager) pull(key, image, platform string, p *pullInFlight) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.pulls, key)
+		m.mu.Unlock()
+		close(p.done)
+	}()
+	slog.Info("agent: pulling image", "tool", m.tool.name, "image", image, "platform", platform)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.tool.bin, m.tool.pullArgs(image, platform)...)
+	cmd.Env = toolEnv(m.tool.bin)
+	tail := &outputTail{}
+	cmd.Stdout, cmd.Stderr = tail, tail
+	if err := cmd.Run(); err != nil {
+		reason := tail.String()
+		if reason == "" {
+			reason = err.Error()
+		}
+		p.err = fmt.Errorf("could not pull image %s: %s", image, reason)
+		slog.Warn("agent: image pull failed", "tool", m.tool.name, "image", image, "error", reason)
+		return
+	}
+	slog.Info("agent: image pulled", "tool", m.tool.name, "image", image)
+}
+
+// outputTail keeps the last few lines a process printed: the runner's or
+// the tool's own explanation of why it stopped ("runner version is
+// deprecated", "no such image", …). It is what the dashboard shows in
+// place of a bare "runner exited". The JIT config never reaches it: it
+// travels in the environment or an env file, never on a command line.
+type outputTail struct {
+	mu      sync.Mutex
+	lines   []string
+	partial string
+}
+
+const (
+	tailLines = 4
+	tailChars = 500
+)
+
+func (t *outputTail) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	text := t.partial + string(p)
+	parts := strings.Split(text, "\n")
+	t.partial = parts[len(parts)-1]
+	if len(t.partial) > 4096 {
+		t.partial = t.partial[len(t.partial)-4096:]
+	}
+	for _, line := range parts[:len(parts)-1] {
+		t.add(line)
+	}
+	return len(p), nil
+}
+
+func (t *outputTail) add(line string) {
+	line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+	if line == "" {
+		return
+	}
+	t.lines = append(t.lines, line)
+	if len(t.lines) > tailLines {
+		t.lines = t.lines[len(t.lines)-tailLines:]
+	}
+}
+
+// String is the kept lines joined on one line, at most tailChars long
+// (the end is kept: the last words are usually the reason).
+func (t *outputTail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	lines := t.lines
+	if p := strings.TrimSpace(t.partial); p != "" {
+		lines = append(append([]string(nil), lines...), p)
+		if len(lines) > tailLines {
+			lines = lines[len(lines)-tailLines:]
+		}
+	}
+	s := strings.Join(lines, " | ")
+	if len(s) > tailChars {
+		s = "…" + s[len(s)-tailChars:]
+	}
+	return s
 }

@@ -9,7 +9,7 @@ import (
 // containerRunArgs builds Apple's `container run` invocation for one job
 // VM (vm_darwin.go). The JIT config travels in envFile (--env-file), never
 // on the command line, where any local user could read it with ps.
-func containerRunArgs(spec backend.Spec, envFile string) (args, env []string) {
+func containerRunArgs(spec backend.Spec, envFile, _ string) (args, env []string) {
 	args = []string{"run", "--rm", "--name", spec.Name}
 	if spec.CPU > 0 {
 		args = append(args, "--cpus", fmt.Sprint(spec.CPU))

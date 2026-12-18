@@ -11,7 +11,7 @@ import (
 )
 
 func TestContainerRunArgsKeepJITOffArgv(t *testing.T) {
-	args, _ := containerRunArgs(backend.Spec{Name: "tci-7", CPU: 2, MemoryMB: 4096, JITConfig: "s3cret"}, "/tmp/x/env")
+	args, _ := containerRunArgs(backend.Spec{Name: "tci-7", CPU: 2, MemoryMB: 4096, JITConfig: "s3cret"}, "/tmp/x/env", "")
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "s3cret") {
 		t.Fatalf("JIT config on the command line: %s", joined)
@@ -26,7 +26,7 @@ func TestCLIManagerEnvFileLifecycle(t *testing.T) {
 	var seen string
 	m := newCLIManager(cliTool{
 		name: "test", bin: "/bin/sh", envFile: true,
-		runArgs: func(spec backend.Spec, envFile string) ([]string, []string) {
+		runArgs: func(spec backend.Spec, envFile, _ string) ([]string, []string) {
 			seen = envFile
 			// Prove the file is readable by the tool, then exit.
 			return []string{"-c", "grep -q '^" + jitEnvVar + "=jit-1$' " + envFile}, nil

@@ -23,6 +23,8 @@ type Options struct {
 	Slots          int
 	// BootDelay holds Create back, as a VM that is still booting.
 	BootDelay time.Duration
+	// Exit is how each runner ends when its time runs out (default: code 0).
+	Exit backend.ExitStatus
 }
 
 type fakeVM struct {
@@ -94,7 +96,7 @@ func (b *Backend) Create(ctx context.Context, spec backend.Spec) (backend.Instan
 		delete(b.wait, spec.Name)
 		b.mu.Unlock()
 		for _, ch := range waiters {
-			ch <- backend.ExitStatus{Code: 0}
+			ch <- b.opt.Exit
 		}
 	}()
 	return backend.Instance{ExternalID: spec.Name, State: "running"}, nil
