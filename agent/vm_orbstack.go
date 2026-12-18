@@ -57,8 +57,11 @@ func orbstackPaths() (docker, orbctl, host string) {
 // orbstackRunArgs builds the `docker run` invocation for one job. The JIT
 // config is passed by name only (`--env NAME`) and inherited from the CLI
 // process's environment, so it never appears on a command line.
-func orbstackRunArgs(host string, spec backend.Spec) (args, env []string) {
+func orbstackRunArgs(host string, spec backend.Spec, platform string) (args, env []string) {
 	args = []string{"--host", host, "run", "--rm", "--name", spec.Name, "--label", orbstackLabel}
+	if platform != "" {
+		args = append(args, "--platform", platform)
+	}
 	if spec.CPU > 0 {
 		args = append(args, "--cpus", fmt.Sprint(spec.CPU))
 	}
@@ -81,8 +84,8 @@ func newOrbstackTool() cliTool {
 	return cliTool{
 		name: "orbstack",
 		bin:  docker,
-		runArgs: func(spec backend.Spec, _ string) ([]string, []string) {
-			return orbstackRunArgs(host, spec)
+		runArgs: func(spec backend.Spec, _, platform string) ([]string, []string) {
+			return orbstackRunArgs(host, spec, platform)
 		},
 		list: func(ctx context.Context) ([]string, error) {
 			out, err := exec.CommandContext(ctx, docker, "--host", host, "ps", "--all",
@@ -94,6 +97,16 @@ func newOrbstackTool() cliTool {
 		},
 		rmArgs: func(id string) []string {
 			return []string{"--host", host, "rm", "--force", id}
+		},
+		inspectArgs: func(image string) []string {
+			return []string{"--host", host, "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image}
+		},
+		pullArgs: func(image, platform string) []string {
+			args := []string{"--host", host, "pull", "--quiet"}
+			if platform != "" {
+				args = append(args, "--platform", platform)
+			}
+			return append(args, image)
 		},
 		health: func() string {
 			if docker == "" {

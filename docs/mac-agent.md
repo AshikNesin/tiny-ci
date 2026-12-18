@@ -62,9 +62,14 @@ What to know about OrbStack:
   example), the agent runs `orbctl start` and waits for the engine.
 - Jobs cannot use Docker themselves (`docker build`, service containers):
   the job container is unprivileged and has no Docker engine inside.
-- The runner image is pulled on the first job and then reused. GitHub
-  stops sending jobs to runners more than 30 days out of date, so refresh
-  it now and then: `docker pull ghcr.io/actions/actions-runner:latest`.
+- The agent pulls the profile's image before the first job and pulls it
+  again in the background once a day, so the weekly runner-image rebuild
+  (which keeps `actions/runner` within GitHub's 30-day window) reaches the
+  Mac. A failed pull fails the job's provisioning with docker's own error,
+  shown on the job and on the host in the dashboard.
+- The image may be GitHub's `actions-runner` image or tiny-ci's own
+  runner image; the agent finds `run.sh` in `/home/runner/actions-runner`,
+  `/home/runner`, `/home/exedev/actions-runner` or `/actions-runner`.
 - CPU and memory per job come from the profile and are capped by what
   OrbStack's VM has (OrbStack → Settings → System).
 
@@ -184,4 +189,6 @@ Then delete the agent on the Hosts page, which revokes its token.
 | Log says `VM tool not usable; reporting unhealthy` with `status=missing` | Neither VM tool is installed, or the one named in `vm_tool` is not. See "VM tools". |
 | Same message with `status=broken` | OrbStack is installed but its engine did not start. Open OrbStack, then restart the service. |
 | Service is not running after a reboot | Nobody has logged in yet. See "Starting after a reboot". |
+| Jobs requeue with "runner exited before taking the job (exit N: …)" | The text in brackets is the runner's (or docker's) last output. "Runner version … is deprecated" means the image is out of date: run the "Build runner image" workflow. |
+| Provisioning fails with `error getting credentials … docker-credential-osxkeychain` | An agent older than this fix runs docker with launchd's minimal PATH. Rebuild the binary and restart the service. |
 | Service restarts in a loop | The binary or config path in the plist no longer exists. Re-run the join with `--install` from the new location. |

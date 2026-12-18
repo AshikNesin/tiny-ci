@@ -1,9 +1,10 @@
 FROM ghcr.io/boldsoftware/exeuntu:latest
 
-# Pin the runner version and its SHA-256 (from actions/runner releases) so the
-# build never depends on the rate-limited GitHub API.
-ARG RUNNER_VERSION=v2.338.2
-ARG RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+# The runner version and its SHA-256. CI (.github/workflows/runner-image.yml)
+# passes the latest release every week; these values are the fallback for a
+# local build. GitHub refuses a runner 30 days after a newer release.
+ARG RUNNER_VERSION=v2.339.1
+ARG RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
 
 USER root
 RUN set -eu; apt-get update -qq; apt-get install -y -qq jq; \

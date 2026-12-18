@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ashiknesin/tiny-ci/backend"
 	"github.com/ashiknesin/tiny-ci/backend/fake"
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
 )
@@ -128,7 +129,10 @@ func TestRunnerExitBeforeJobRequeues(t *testing.T) {
 	env := newTestEnv(t)
 	repo := env.seedRepo("acme/flaky-runner", "private", "", "main")
 	env.seedProfile("default", "either")
-	beID := env.seedFakeBackend("exe.dev", 4, fake.Options{RunSeconds: 1})
+	const reason = "An error occurred: Runner version v2.300.0 is deprecated and cannot receive messages."
+	beID := env.seedFakeBackend("exe.dev", 4, fake.Options{
+		RunSeconds: 1, Exit: backend.ExitStatus{Code: 1, Err: reason},
+	})
 	env.seedRoute("", "private", "", []int64{beID}, 0)
 
 	const a = 4001
@@ -148,6 +152,10 @@ func TestRunnerExitBeforeJobRequeues(t *testing.T) {
 		evs, _ := dbgen.New(env.DB).ListJobEvents(context.Background(), job.ID)
 		for _, ev := range evs {
 			if strings.Contains(ev.Note, "runner exited before taking the job") {
+				// The note carries the runner's own reason, not just "exited".
+				if !strings.Contains(ev.Note, "(exit 1: "+reason+")") {
+					t.Fatalf("requeue note lacks the runner's exit reason: %q", ev.Note)
+				}
 				return
 			}
 		}

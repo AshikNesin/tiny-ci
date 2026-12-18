@@ -1,6 +1,10 @@
 name: Build runner image
 on:
   workflow_dispatch:
+  # GitHub stops sending jobs to a runner 30 days after a newer release, and
+  # JIT runners cannot update themselves: rebuild weekly on the latest one.
+  schedule:
+    - cron: "17 4 * * 1"
   push:
     paths: [".github/workflows/runner-image.yml", ".github/runner-image.Dockerfile"]
 jobs:
@@ -11,6 +15,25 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+      # The latest actions/runner release and its tarball's SHA-256, from the
+      # release's own asset digest. The Dockerfile's pinned values are only
+      # the fallback for a local build.
+      - name: Resolve latest actions/runner
+        id: runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rel=$(gh api repos/actions/runner/releases/latest)
+          version=$(jq -r .tag_name <<<"$rel")
+          digest=$(jq -r --arg n "actions-runner-linux-x64-${version#v}.tar.gz" \
+            '.assets[] | select(.name == $n) | .digest' <<<"$rel")
+          case "$digest" in sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::no sha256 digest for the linux-x64 tarball of $version (got '$digest')"; exit 1 ;;
+          esac
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "sha256=${digest#sha256:}" >>"$GITHUB_OUTPUT"
+          echo "actions/runner $version" >>"$GITHUB_STEP_SUMMARY"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -21,4 +44,9 @@ jobs:
           context: .
           file: .github/runner-image.Dockerfile
           push: true
-          tags: ghcr.io/ashiknesin/tinyci-runner:linux-amd64
+          build-args: |
+            RUNNER_VERSION=${{ steps.runner.outputs.version }}
+            RUNNER_SHA256=${{ steps.runner.outputs.sha256 }}
+          tags: |
+            ghcr.io/ashiknesin/tinyci-runner:linux-amd64
+            ghcr.io/ashiknesin/tinyci-runner:linux-amd64-${{ steps.runner.outputs.version }}

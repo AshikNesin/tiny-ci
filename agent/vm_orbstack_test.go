@@ -14,14 +14,14 @@ import (
 func TestOrbstackRunArgs(t *testing.T) {
 	args, env := orbstackRunArgs("unix:///x/docker.sock", backend.Spec{
 		Name: "tci-7", CPU: 4, MemoryMB: 8192, JITConfig: "s3cret",
-	})
+	}, "linux/amd64")
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "s3cret") {
 		t.Fatalf("JIT config must not be on the command line: %s", joined)
 	}
 	for _, want := range []string{
 		"--host unix:///x/docker.sock run --rm --name tci-7",
-		"--label " + orbstackLabel, "--cpus 4", "--memory 8192m",
+		"--label " + orbstackLabel, "--platform linux/amd64", "--cpus 4", "--memory 8192m",
 		"--env " + jitEnvVar + " " + defaultRunnerImage,
 	} {
 		if !strings.Contains(joined, want) {
@@ -63,9 +63,9 @@ func TestOrbstackLive(t *testing.T) {
 	// The image stands in for the runner: it prints whether the JIT config
 	// arrived, then stays up until destroyed.
 	spec := backend.Spec{Name: job, CPU: 1, MemoryMB: 256, Image: "busybox", JITConfig: "jit-abc"}
-	args, env := tool.runArgs(spec, "")
+	args, env := tool.runArgs(spec, "", "")
 	args = append(args[:len(args)-len(runnerCommand)], "sh", "-c", `test "$`+jitEnvVar+`" = jit-abc && sleep 300`)
-	m.tool.runArgs = func(backend.Spec, string) ([]string, []string) { return args, env }
+	m.tool.runArgs = func(backend.Spec, string, string) ([]string, []string) { return args, env }
 	if err := m.Create(ctx, spec); err != nil {
 		t.Fatal(err)
 	}
