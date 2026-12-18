@@ -93,6 +93,9 @@ type cliManager struct {
 	tails   map[string]*outputTail   // VM name → the end of its output
 	pulls   map[string]*pullInFlight // image → its running pull
 	pulled  map[string]time.Time     // image → when this process last pulled it
+	// noNative: native sibling tags (see ensureNative) that could not be
+	// pulled, and when.
+	noNative map[string]time.Time
 
 	healthMu sync.Mutex
 	healthAt time.Time
@@ -103,6 +106,7 @@ func newCLIManager(tool cliTool) *cliManager {
 	return &cliManager{
 		tool: tool, procs: map[string]*exec.Cmd{}, secrets: map[string]string{},
 		tails: map[string]*outputTail{}, pulls: map[string]*pullInFlight{}, pulled: map[string]time.Time{},
+		noNative: map[string]time.Time{},
 	}
 }
 
@@ -123,7 +127,8 @@ func (m *cliManager) Create(ctx context.Context, spec backend.Spec) error {
 	if spec.Name == "" {
 		return fmt.Errorf("no VM name in spec")
 	}
-	platform, err := m.ensureImage(ctx, imageOrDefault(spec.Image), spec.Arch)
+	spec.Image = imageOrDefault(spec.Image)
+	platform, err := m.ensureNative(ctx, &spec)
 	if err != nil {
 		return fmt.Errorf("%s: %w", m.tool.name, err)
 	}
@@ -304,7 +309,7 @@ type pullInFlight struct {
 // returns the platform to run it as. The profile's arch picks the variant;
 // for "either", the machine's own arch is preferred and the other one,
 // emulated (OrbStack runs amd64 under Rosetta), is used when the image has
-// no native variant: tiny-ci's runner image is amd64 only. A pull that
+// no native variant (see ensureNative for tiny-ci's own). A pull that
 // outlasts pullWait keeps going in the background. A present image is used
 // as is, and refreshed in the background once a day.
 func (m *cliManager) ensureImage(ctx context.Context, image, arch string) (string, error) {
@@ -362,6 +367,65 @@ func (m *cliManager) startPull(image, platform string) *pullInFlight {
 		go m.pull(key, image, platform, p)
 	}
 	return p
+}
+
+// ensureNative is ensureImage for spec, preferring a native image: when the
+// profile takes either arch and its image's tag names the other arch
+// (tinyci-runner:linux-amd64), the same tag naming this machine's arch
+// (tinyci-runner:linux-arm64) runs instead, if it can be pulled. tiny-ci's
+// amd64 image is built on exe.dev's amd64-only base, and runs on an Apple
+// silicon Mac only under Rosetta, several times slower. spec.Image becomes
+// the image that runs. A profile of arch amd64 keeps its image, emulated.
+func (m *cliManager) ensureNative(ctx context.Context, spec *backend.Spec) (string, error) {
+	native := nativeSibling(spec.Image, spec.Arch)
+	if native == "" || m.tool.inspectArgs == nil {
+		return m.ensureImage(ctx, spec.Image, spec.Arch)
+	}
+	m.mu.Lock()
+	missing := time.Since(m.noNative[native]) < refreshEvery
+	m.mu.Unlock()
+	if !missing {
+		platform, err := m.ensureImage(ctx, native, runtime.GOARCH)
+		if err == nil {
+			spec.Image = native
+			return platform, nil
+		}
+		if strings.Contains(err.Error(), "still downloading") {
+			return "", err // the pull goes on; a later attempt runs it
+		}
+		// No such tag (yet): run the profile's own image, and ask again
+		// after a day rather than on every job.
+		slog.Warn("agent: no native image; running the profile's image", "image", spec.Image, "native", native, "error", err)
+		m.mu.Lock()
+		m.noNative[native] = time.Now()
+		m.mu.Unlock()
+	}
+	return m.ensureImage(ctx, spec.Image, spec.Arch)
+}
+
+// nativeSibling is image with the other arch in its tag replaced by this
+// machine's (":linux-amd64-v2.339.1" → ":linux-arm64-v2.339.1"), for a
+// profile of arch "either"; "" when there is none.
+func nativeSibling(image, arch string) string {
+	if arch != "either" && arch != "" {
+		return ""
+	}
+	other := strings.TrimPrefix(otherPlatform(), "linux/")
+	colon := strings.LastIndex(image, ":")
+	if colon < 0 || strings.Contains(image, "@") || strings.Contains(image[colon:], "/") {
+		return ""
+	}
+	parts := strings.Split(image[colon+1:], "-")
+	found := false
+	for i, p := range parts {
+		if p == other {
+			parts[i], found = runtime.GOARCH, true
+		}
+	}
+	if !found {
+		return ""
+	}
+	return image[:colon+1] + strings.Join(parts, "-")
 }
 
 // archPlatform maps a profile arch to an image platform ("" for either).
