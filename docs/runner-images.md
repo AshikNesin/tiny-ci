@@ -157,6 +157,7 @@ under Rosetta, in about 5 minutes once the base images are cached.
    ```
    export DOCKER_HOST=unix://$HOME/.orbstack/run/docker.sock
    export DOCKER_CONFIG=$(mktemp -d) && echo '{}' > $DOCKER_CONFIG/config.json
+   ln -s ~/.docker/cli-plugins $DOCKER_CONFIG/cli-plugins   # buildx lives here
    gh auth token | docker login ghcr.io -u "$(gh api user -q .login)" --password-stdin
    .github/runner-image.sh            # ARCHES=arm64 for the Mac image only
    rm -r "$DOCKER_CONFIG"; unset DOCKER_CONFIG
