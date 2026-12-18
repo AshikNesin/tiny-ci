@@ -4,7 +4,13 @@ The Mac agent is the same `tiny-ci` binary run as `tiny-ci agent`. It dials
 out to the control plane over a WebSocket (no inbound port needed), and
 starts one fresh Linux instance per job with a VM tool: Apple's `container`
 or OrbStack. This page covers installing it as a background service that
-survives restarts.
+survives restarts, operating and upgrading it, and running public
+repositories on it.
+
+Related: [runner-images.md](runner-images.md) covers which image a job
+runs and how it stays current, and
+[troubleshooting.md](troubleshooting.md) is the runbook for jobs that do
+not run.
 
 ## Requirements
 
@@ -61,15 +67,14 @@ What to know about OrbStack:
 - If OrbStack is not running when the agent starts (after a reboot, for
   example), the agent runs `orbctl start` and waits for the engine.
 - Jobs cannot use Docker themselves (`docker build`, service containers):
-  the job container is unprivileged and has no Docker engine inside.
-- The agent pulls the profile's image before the first job and pulls it
-  again in the background once a day, so the weekly runner-image rebuild
-  (which keeps `actions/runner` within GitHub's 30-day window) reaches the
-  Mac. A failed pull fails the job's provisioning with docker's own error,
-  shown on the job and on the host in the dashboard.
-- The image may be GitHub's `actions-runner` image or tiny-ci's own
-  runner image; the agent finds `run.sh` in `/home/runner/actions-runner`,
-  `/home/runner`, `/home/exedev/actions-runner` or `/actions-runner`.
+  the job container is unprivileged and has no Docker engine inside. See
+  [Known limits](#known-limits).
+- The agent pulls the profile's image before the job starts and refreshes
+  it in the background once a day. It picks the image's arch from the
+  profile, running amd64-only images under Rosetta when the profile says
+  `either`, and finds the runner in either image layout. A failed pull
+  fails provisioning with docker's own error. Details:
+  [runner-images.md](runner-images.md).
 - CPU and memory per job come from the profile and are capped by what
   OrbStack's VM has (OrbStack → Settings → System).
 
@@ -117,6 +122,43 @@ agent in the foreground with `tiny-ci agent`.
 | Log | `~/Library/Logs/tiny-ci/agent.log` |
 | Restart policy | `RunAtLoad` + `KeepAlive`: started at login, restarted if it exits |
 
+## PATH and Docker credentials
+
+launchd starts the agent with a minimal environment:
+`PATH=/usr/bin:/bin:/usr/sbin:/sbin`. That matters for OrbStack, because:
+
+- `~/.docker/config.json` usually says `"credsStore": "osxkeychain"`
+  (Docker Desktop and OrbStack both write it).
+- docker then runs `docker-credential-osxkeychain` on **every** pull, even
+  of a public image, and fails the pull if it cannot find it:
+
+  ```
+  docker: error getting credentials - err: exec: "docker-credential-osxkeychain": executable file not found in $PATH
+  ```
+
+- The helper ships beside OrbStack's docker
+  (`/Applications/OrbStack.app/Contents/MacOS/xbin/`) and is linked into
+  `/usr/local/bin`, neither of which is on launchd's `PATH`.
+
+The agent therefore runs docker with docker's own directory,
+`/usr/local/bin` and `/opt/homebrew/bin` put in front of its `PATH`. You do
+not need to edit the plist or `~/.docker/config.json`. Agents built before
+PR #8 lack this, and every job on them fails as
+"runner exited before taking the job". [Upgrade](#upgrade) them.
+
+To see what docker does under launchd's environment:
+
+```
+env -i HOME=$HOME PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+  /Applications/OrbStack.app/Contents/MacOS/xbin/docker \
+  --host unix://$HOME/.orbstack/run/docker.sock pull busybox
+```
+
+The keychain helper reads the login keychain. Under a LaunchAgent that
+works while the user is logged in (see
+[Starting after a reboot](#starting-after-a-reboot)). Public images need
+no stored credentials either way.
+
 ## Starting after a reboot
 
 The service is a per-user LaunchAgent, so launchd starts it when **that
@@ -160,14 +202,118 @@ A healthy start logs `agent: VM tool ready` with the tool it picked, then
 `agent: connected to control plane`, and the machine shows as connected
 with "VM tool ok" on the Hosts page.
 
+### Logs
+
+Everything goes to `~/Library/Logs/tiny-ci/agent.log` (stdout and stderr
+of the service). Times are the Mac's local time, while the dashboard and
+GitHub use UTC.
+
+| Line | Meaning |
+|---|---|
+| `agent: connected to control plane` / `connection lost, reconnecting` | The WebSocket. A reconnect every few hours (Cloudflare restarting its proxy) is normal. |
+| `agent: pulling image … platform=…` / `image pulled` / `image pull failed … error=…` | Image fetches. See [runner-images.md](runner-images.md#how-the-mac-gets-the-image). |
+| `agent: image has no native variant; running it emulated` | An amd64-only image on a profile of arch `either`. |
+| `… vm=tci-2228` | Output of one job container: docker's own messages, then the runner's (`√ Connected to GitHub`, `Current runner version`, `Listening for Jobs`, `Running job: …`, `Job … completed with result: …`). |
+
+Follow one job's VM: `grep 'vm=tci-2228' ~/Library/Logs/tiny-ci/agent.log`.
+
+The log is not rotated. Truncate it if it grows large:
+`: > ~/Library/Logs/tiny-ci/agent.log`.
+
 ## Upgrade
 
-Rebuild over the same path, then restart the service:
+Keep the previous binary next to the new one, rebuild over the same path,
+then restart the service:
 
 ```
+cp ~/.local/bin/tiny-ci ~/.local/bin/tiny-ci.bak-$(date +%Y%m%d)
 git pull && go build -o ~/.local/bin/tiny-ci ./cmd/tiny-ci
 launchctl kickstart -k gui/$(id -u)/dev.tinyci.agent
+tail -3 ~/Library/Logs/tiny-ci/agent.log   # VM tool ready, connected
 ```
+
+The backup is named `tiny-ci.bak-YYYYMMDD`. To roll back, copy it over
+`~/.local/bin/tiny-ci` and restart the same way. Delete old backups once
+the new build has run jobs.
+
+A restart can interrupt jobs that are running: the new agent process no
+longer watches their containers. Restart when the Mac is idle (`docker
+--host unix://$HOME/.orbstack/run/docker.sock ps --filter
+label=dev.tinyci.vm=1` lists running job containers). On reconnect the agent sends a fresh
+`hello`, which also clears a host the dashboard marked degraded or offline.
+
+The agent and the control plane are versioned together but deploy
+separately. The agent speaks the same protocol to older and newer control
+planes. A control plane older than PR #8 ignores the exit reason the agent
+sends, so job notes stay a bare "runner exited" until it is redeployed.
+
+## Public repositories on the Mac
+
+By default, public repositories never run on the Mac (SEC-1): anyone can
+open a pull request against them, and the Mac is your machine. To run a
+public repository's CI on the Mac, all of these must hold:
+
+1. **The repo's host switch is on.** Repositories page → the **On Mac**
+   column → switch it to "allowed". For a public repo, tiny-ci asks you to
+   confirm ("Allow this public repo on your Mac?").
+2. **A routing rule sends the repo to the Mac.** Rules are matched top to
+   bottom and the first match wins. The seeded defaults put
+   "public → exe.dev" first, so a public repo never reaches a later rule
+   that lists the Mac. Add a rule above it that matches the repo (by exact
+   name, an `owner/*` glob, or visibility `public`) and lists the Mac
+   host, with exe.dev after it for overflow if you like. When a repo is
+   allowed but no rule can send it to the Mac, the Repositories page warns
+   under its switch, for example "Router rule 1 matches first".
+3. **The workflow asks for tiny-ci.** `runs-on: tiny-ci` (the default
+   profile) or `runs-on: tiny-ci-<profile>`. The profile's arch must fit
+   the Mac (`arm64` or `either`, or `amd64` run emulated). See
+   [runner-images.md](runner-images.md#arch-selection-on-the-mac).
+4. **The repo has not run untrusted fork PRs** (below).
+
+### Fork pull requests
+
+A fork PR runs code its author wrote. The repo's **fork policy** decides
+what happens to it:
+
+| Policy | Fork PR jobs | Default for |
+|---|---|---|
+| **Refuse** | No VM is created. The job stays queued, marked `refused: fork PR`. | Private repos |
+| **Sandbox** | exe.dev only, with a read-only cache and a strict 15-minute limit. Never the Mac. | Public repos |
+| **Allow** | Treated like any other job in the repo, so the Mac too. | — |
+
+**Use Refuse or Sandbox for any repo that runs on the Mac. Never Allow.**
+With Allow, a stranger's pull request runs on your Mac, separated from
+macOS only by OrbStack's VM and from your other jobs only by a container
+boundary.
+
+**After a repo has seen a fork PR, none of its jobs use the Mac** unless
+its policy is Allow. GitHub hands a queued job to *any* online runner
+whose labels match its `runs-on`, and a fork PR's author writes its own
+`runs-on`. A Mac runner started for one of the repo's own jobs could
+therefore pick up a fork PR job waiting for the same labels. To rule that
+out, tiny-ci sends all jobs of such a repo to exe.dev. The Repositories
+page shows "runs fork PRs: kept off the Mac", and the job's routing note
+says "… does not take this repo's jobs: it runs fork PRs". This is
+deliberate. The only way to use the Mac again is
+Allow, which is exactly the exposure above, so for a public repo that
+receives fork PRs, accept exe.dev.
+
+## Known limits
+
+- **No Docker inside jobs.** Mac job containers are unprivileged and have
+  no Docker engine. Steps such as `docker build`,
+  `docker/setup-qemu-action`, `docker/build-push-action` or `services:`
+  fail at their first docker call. Route those jobs to exe.dev: give them
+  their own profile (`runs-on: tiny-ci-<profile>`) and a routing rule
+  matching that profile that lists only exe.dev, placed above the Mac
+  rule.
+- **Emulation is slower.** tiny-ci's runner image is amd64-only, so on
+  the Mac it runs under Rosetta. Jobs pass, but CPU-heavy steps take
+  longer, and short fixed timeouts can trip, especially with several jobs
+  at once. Lower the host's slots, raise the test timeouts, or use an
+  image with a native arm64 variant. A native arm64 tiny-ci image is
+  future work. See [runner-images.md](runner-images.md#known-limits).
+- **Weaker isolation with OrbStack.** See [VM tools](#vm-tools).
 
 ## Uninstall
 
@@ -189,6 +335,8 @@ Then delete the agent on the Hosts page, which revokes its token.
 | Log says `VM tool not usable; reporting unhealthy` with `status=missing` | Neither VM tool is installed, or the one named in `vm_tool` is not. See "VM tools". |
 | Same message with `status=broken` | OrbStack is installed but its engine did not start. Open OrbStack, then restart the service. |
 | Service is not running after a reboot | Nobody has logged in yet. See "Starting after a reboot". |
-| Jobs requeue with "runner exited before taking the job (exit N: …)" | The text in brackets is the runner's (or docker's) last output. "Runner version … is deprecated" means the image is out of date: run the "Build runner image" workflow. |
-| Provisioning fails with `error getting credentials … docker-credential-osxkeychain` | An agent older than this fix runs docker with launchd's minimal PATH. Rebuild the binary and restart the service. |
+| `error getting credentials … docker-credential-osxkeychain` in the log | An agent older than PR #8 runs docker with launchd's minimal PATH. See [PATH and Docker credentials](#path-and-docker-credentials), then [upgrade](#upgrade). |
 | Service restarts in a loop | The binary or config path in the plist no longer exists. Re-run the join with `--install` from the new location. |
+
+For jobs that do not run (runner exits, provision failures, an unhealthy
+host, stuck queued runs), see [troubleshooting.md](troubleshooting.md).
