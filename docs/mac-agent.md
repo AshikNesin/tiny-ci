@@ -48,6 +48,15 @@ How many job VMs run at once on a Mac is the lower of two numbers:
   `tiny-ci join`). It is the machine-side ceiling, so the dashboard can never
   send a Mac more VMs than its owner allowed on the machine.
 
+**Keep it at 3 on the Mac mini** (M4: 4 performance and 6 efficiency
+cores; OrbStack's VM has 10 CPUs and 16 GB). The default profile gives a job
+4 vCPUs and 8 GB, so five jobs asked for twice the CPUs and 2.5 times the
+memory there is, and CPU-heavy test suites with fixed 5 s timeouts timed
+out one another, a different test each run. Three jobs keep the CPUs only
+slightly oversubscribed (12 vCPUs on 10) and leave about 5 GB each. More
+jobs queue and start as slots free up, or overflow to exe.dev where the
+router allows it. With a bigger profile (8 vCPUs), use 2.
+
 To run more jobs at once, raise both: edit `"slots"` in `agent.json`, restart
 the service (`launchctl kickstart -k gui/$(id -u)/dev.tinyci.agent`),
 then set the host's slots on the Hosts page. `tiny-ci agent --slots N` overrides
@@ -70,11 +79,12 @@ What to know about OrbStack:
   the job container is unprivileged and has no Docker engine inside. See
   [Known limits](#known-limits).
 - The agent pulls the profile's image before the job starts and refreshes
-  it in the background once a day. It picks the image's arch from the
-  profile, running amd64-only images under Rosetta when the profile says
-  `either`, and finds the runner in either image layout. A failed pull
-  fails provisioning with docker's own error. Details:
-  [runner-images.md](runner-images.md).
+  it in the background once a day. Jobs run natively on arm64: for a
+  profile of arch `either` that names `tinyci-runner:linux-amd64`, the
+  agent runs `tinyci-runner:linux-arm64` instead. Only a profile of arch
+  `amd64`, or an image with no arm64 variant at all, runs under Rosetta. A
+  failed pull fails provisioning with docker's own error. Details:
+  [runner-images.md](runner-images.md#arch-selection-on-the-mac).
 - CPU and memory per job come from the profile and are capped by what
   OrbStack's VM has (OrbStack → Settings → System).
 
@@ -212,6 +222,7 @@ GitHub use UTC.
 |---|---|
 | `agent: connected to control plane` / `connection lost, reconnecting` | The WebSocket. A reconnect every few hours (Cloudflare restarting its proxy) is normal. |
 | `agent: pulling image … platform=…` / `image pulled` / `image pull failed … error=…` | Image fetches. See [runner-images.md](runner-images.md#how-the-mac-gets-the-image). |
+| `agent: no native image; running the profile's image … native=…:linux-arm64` | The arm64 sibling of an `…-amd64` tag could not be pulled, so the job runs the amd64 image under Rosetta. Retried a day later. See [runner-images.md](runner-images.md#arch-selection-on-the-mac). |
 | `agent: image has no native variant; running it emulated` | An amd64-only image on a profile of arch `either`. |
 | `… vm=tci-2228` | Output of one job container: docker's own messages, then the runner's (`√ Connected to GitHub`, `Current runner version`, `Listening for Jobs`, `Running job: …`, `Job … completed with result: …`). |
 
@@ -307,12 +318,11 @@ receives fork PRs, accept exe.dev.
   their own profile (`runs-on: tiny-ci-<profile>`) and a routing rule
   matching that profile that lists only exe.dev, placed above the Mac
   rule.
-- **Emulation is slower.** tiny-ci's runner image is amd64-only, so on
-  the Mac it runs under Rosetta. Jobs pass, but CPU-heavy steps take
-  longer, and short fixed timeouts can trip, especially with several jobs
-  at once. Lower the host's slots, raise the test timeouts, or use an
-  image with a native arm64 variant. A native arm64 tiny-ci image is
-  future work. See [runner-images.md](runner-images.md#known-limits).
+- **Emulation is slower.** Jobs run natively on the arm64 image, but a
+  profile of arch `amd64` (or an image with no arm64 variant) runs under
+  Rosetta, where CPU-heavy steps take several times longer and short fixed
+  test timeouts trip. Keep such profiles for jobs that need x86_64. See
+  [runner-images.md](runner-images.md#known-limits).
 - **Weaker isolation with OrbStack.** See [VM tools](#vm-tools).
 
 ## Uninstall

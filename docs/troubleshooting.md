@@ -130,7 +130,8 @@ The job was not started because recent account payments have failed or your spen
 
 This is not a code failure. Fix the payment method or raise the spending
 limit under GitHub → Settings → Billing and plans, then
-[run the workflow by hand](runner-images.md#rebuild-by-hand). While billing
+[run the workflow by hand](runner-images.md#rebuild-by-hand). Until then,
+[build and push from the Mac mini](runner-images.md#rebuild-by-hand). While billing
 is blocked, the weekly rebuild does not run. Keep an eye on the 30-day
 runner window, because the Mac keeps running the last image it pulled.
 

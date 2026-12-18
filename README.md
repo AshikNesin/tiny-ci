@@ -28,8 +28,8 @@ jobs:
 | Router: ordered rules, overflow wait, per-rule slots, arch, spend caps | ✅ |
 | exe.dev backend client (create/start/destroy/list by tag) | ✅ code, ⏳ needs the spike |
 | Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ✅ OrbStack (running real jobs on a Mac mini), ⏳ `container` CLI needs macOS 26 |
-| Mac image handling: pull before start, daily refresh, arch pick (Rosetta for amd64-only), exit reasons in job notes | ✅ |
-| Runner image kept current: weekly rebuild on the latest `actions/runner`, checksum-verified | ✅ ([docs/runner-images.md](docs/runner-images.md)) |
+| Mac image handling: pull before start, daily refresh, native arm64 image for `either` profiles (Rosetta only for `amd64` ones), exit reasons in job notes | ✅ |
+| Runner images: `linux-amd64` (exe.dev's exeuntu), native `linux-arm64` (Ubuntu 24.04) and multi-arch `linux`, rebuilt weekly on the latest `actions/runner`, checksum-verified, buildable on the Mac | ✅ ([docs/runner-images.md](docs/runner-images.md)) |
 | Fork PR policy, cache trust rule, public-repo placement (SEC-1) | ✅ |
 | Dashboard: Jobs / Router / Hosts / Profiles / Caches / Repositories | ✅ |
 | Missed-webhook redelivery (GH-4), installation/repo resync | ✅ |
@@ -100,7 +100,7 @@ temp dir unless you pass `-db`.
 | | |
 |---|---|
 | [docs/mac-agent.md](docs/mac-agent.md) | Installing and running the Mac agent: launchd, PATH and Docker credentials, logs, upgrades, public repos and fork PRs, known limits |
-| [docs/runner-images.md](docs/runner-images.md) | Which image a job runs, arch selection and Rosetta, image pulls, the weekly `actions/runner` rebuild, rebuilding by hand |
+| [docs/runner-images.md](docs/runner-images.md) | The amd64, arm64 and multi-arch runner images, arch selection on the Mac, image pulls, the weekly `actions/runner` rebuild, building and pushing from the Mac |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Runbook: "runner exited before taking the job", "provision failed", unhealthy hosts, stuck queued runs, blocked image builds |
 | [docs/development.md](docs/development.md) | Code layout, the wire contract, demo mode |
 
@@ -124,8 +124,8 @@ for the code layout, the wire contract and the demo mode.
 - **Apple `container`**: boot time, flags and cache mounting on a real
   Mac. The agent's darwin VM manager is written but needs macOS 26 +
   Apple silicon to run. (The **OrbStack** path is verified: a Mac mini
-  runs real GitHub jobs through it, with JIT runners, image pulls and
-  Rosetta emulation.)
+  runs real GitHub jobs through it, with JIT runners, image pulls and the
+  native arm64 image.)
 - **GitHub**: JIT runner latency at scale. The Mac path has proven that
   the JIT flow works against real GitHub. The fake GitHub used in tests
   implements the endpoints tiny-ci calls.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -97,15 +98,15 @@ pull) img="$2"; plat=""
                  echo "no matching manifest for linux/native in the manifest list entries" >&2; exit 1 ;;
       esac
       echo "Unable to find image '$img' locally"; echo "denied: requested access to the resource is denied" >&2; exit 1 ;;
-run) echo "runner up as ${2:-default}"; exit 0 ;;
+run) echo "runner up as ${2:-default}"; echo "$3" >"$d/ran"; exit 0 ;;
 esac`
 	if err := os.WriteFile(tool, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	m := newCLIManager(cliTool{
 		name: "test", bin: tool,
-		runArgs: func(_ backend.Spec, _, platform string) ([]string, []string) {
-			return []string{"run", platform}, nil
+		runArgs: func(spec backend.Spec, _, platform string) ([]string, []string) {
+			return []string{"run", platform, spec.Image}, nil
 		},
 		list:        func(context.Context) ([]string, error) { return nil, nil },
 		rmArgs:      func(string) []string { return []string{"rm"} },
@@ -117,9 +118,13 @@ esac`
 			return []string{"pull", image}
 		},
 	})
-	run := func(name, image string) backend.ExitStatus {
+	run := func(name, image string, arch ...string) backend.ExitStatus {
 		t.Helper()
-		if err := m.Create(t.Context(), backend.Spec{Name: name, JITConfig: "j", Image: image}); err != nil {
+		spec := backend.Spec{Name: name, JITConfig: "j", Image: image}
+		if len(arch) > 0 {
+			spec.Arch = arch[0]
+		}
+		if err := m.Create(t.Context(), spec); err != nil {
 			t.Fatal(err)
 		}
 		st, err := m.Wait(t.Context(), name)
@@ -143,5 +148,45 @@ esac`
 	// Now present: no second pull, same platform.
 	if st := run("tci-6", "foreign/img"); st.Err != "runner up as "+other {
 		t.Fatalf("cached foreign/img ran as %q", st.Err)
+	}
+
+	ran := func() string {
+		b, _ := os.ReadFile(filepath.Join(dir, "ran"))
+		return strings.TrimSpace(string(b))
+	}
+	otherArch, native := strings.TrimPrefix(other, "linux/"), runtime.GOARCH
+	// A tag naming the other arch runs its native sibling when the
+	// profile takes either arch…
+	run("tci-7", "good/img:linux-"+otherArch+"-v2", "either")
+	if got := ran(); got != "good/img:linux-"+native+"-v2" {
+		t.Fatalf("either profile ran %q, want the native tag", got)
+	}
+	// …but as named when the profile asks for that arch…
+	run("tci-8", "good/img:linux-"+otherArch, otherArch)
+	if got := ran(); got != "good/img:linux-"+otherArch {
+		t.Fatalf("%s profile ran %q", otherArch, got)
+	}
+	// …and as named, emulated, when there is no native tag.
+	if st := run("tci-9", "foreign/img:linux-"+otherArch, "either"); st.Err != "runner up as "+other ||
+		ran() != "foreign/img:linux-"+otherArch {
+		t.Fatalf("no native tag: ran %q as %q", ran(), st.Err)
+	}
+}
+
+func TestNativeSibling(t *testing.T) {
+	other, native := strings.TrimPrefix(otherPlatform(), "linux/"), runtime.GOARCH
+	for _, c := range []struct{ image, arch, want string }{
+		{"ghcr.io/o/tinyci-runner:linux-" + other, "either", "ghcr.io/o/tinyci-runner:linux-" + native},
+		{"ghcr.io/o/tinyci-runner:linux-" + other + "-v2.339.1", "", "ghcr.io/o/tinyci-runner:linux-" + native + "-v2.339.1"},
+		{"ghcr.io/o/tinyci-runner:linux-" + other, other, ""},
+		{"ghcr.io/o/tinyci-runner:linux-" + other, native, ""},
+		{"ghcr.io/o/tinyci-runner:linux", "either", ""},
+		{"ghcr.io/o/tinyci-runner:" + other + "ish", "either", ""},
+		{"localhost:5000/" + other + "-img", "either", ""},
+		{"ghcr.io/o/img@sha256:" + other, "either", ""},
+	} {
+		if got := nativeSibling(c.image, c.arch); got != c.want {
+			t.Errorf("nativeSibling(%q, %q) = %q, want %q", c.image, c.arch, got, c.want)
+		}
 	}
 }

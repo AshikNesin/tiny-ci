@@ -1,6 +1,6 @@
 FROM ghcr.io/boldsoftware/exeuntu:latest
 
-# The runner version and its SHA-256. CI (.github/workflows/runner-image.yml)
+# The runner version and its SHA-256. CI (.github/runner-image.sh)
 # passes the latest release every week; these values are the fallback for a
 # local build. GitHub refuses a runner 30 days after a newer release.
 ARG RUNNER_VERSION=v2.339.1
