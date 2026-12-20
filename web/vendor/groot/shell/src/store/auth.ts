@@ -1,8 +1,10 @@
-// TINY-CI OVERRIDE of @groot/shell/store/auth (skipped by
-// scripts/sync-groot.sh). Same public surface as groot's store so the vendored
-// Layout, ProtectedRoute, query-client and useSignOut work unchanged, minus
-// what tiny-ci does not have: emails, passkeys and multiple accounts.
-// tiny-ci has one admin, signed in with a password (Go: srv/api_v1.go).
+// TINY-CI OVERRIDE of @groot/shell/store/auth (in additional_exclusions of
+// .groot/boilerplate-sync.json, so groot-go sync leaves it alone). Same
+// public surface as groot's store so the vendored Layout, ProtectedRoute,
+// query-client and useSignOut work unchanged, minus what tiny-ci does not
+// have: emails, passkeys and multiple accounts. tiny-ci has one admin,
+// signed in with a password (Go: srv/api_v1.go). The email/passkey shapes
+// below exist only so groot's own sign-in pages (unused here) typecheck.
 import { create } from "zustand";
 import { ApiError, apiClient } from "@groot/shell/lib/api";
 import { describeError } from "@groot/shell/lib/feedback";
@@ -12,6 +14,8 @@ export interface SessionUser {
   id: number;
   email: string;
   name: string | null;
+  /** groot's admin-only pages; tiny-ci's API never sends it (no such pages). */
+  isAdmin?: boolean;
 }
 
 export type AuthStatus =
@@ -25,9 +29,13 @@ interface AuthState {
   hasCheckedAuth: boolean;
   /** Bumped on every sign-in and sign-out (the query cache resets on it). */
   generation: number;
-  login: (password: string) => Promise<SessionUser>;
+  /** Sign in with the admin password. groot's (email, password) form is
+   *  accepted for type compatibility; the email is ignored. */
+  login: (...args: [password: string] | [email: string, password: string]) => Promise<SessionUser>;
   /** First run: set the admin password and sign in. 403 once it is set. */
-  setup: (password: string) => Promise<SessionUser>;
+  setup: (values: string | { email?: string; password: string; name?: string }) => Promise<SessionUser>;
+  /** tiny-ci has no passkeys: always rejects. */
+  loginWithPasskey: () => Promise<SessionUser>;
   logout: () => Promise<void>;
   checkAuth: () => Promise<void>;
   clearAuth: () => void;
@@ -68,17 +76,21 @@ export const useAuthStore = create<AuthState>((set, get) => {
     hasCheckedAuth: false,
     generation: 0,
 
-    login: (password) =>
+    login: (...args) =>
       signIn(async () => {
+        const password = args.length === 2 ? args[1] : args[0];
         const { user } = await apiClient.post<{ user: SessionUser }>("/auth/login", { password });
         return user;
       }),
 
-    setup: (password) =>
+    setup: (values) =>
       signIn(async () => {
+        const password = typeof values === "string" ? values : values.password;
         const { user } = await apiClient.post<{ user: SessionUser }>("/auth/setup", { password });
         return user;
       }),
+
+    loginWithPasskey: () => Promise.reject(new Error("tiny-ci signs in with a password only.")),
 
     logout: async () => {
       try {

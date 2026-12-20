@@ -4,8 +4,10 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
+	"github.com/ashiknesin/tiny-ci/kit/sqlitedb"
 )
 
 // Reopening a database must not re-run migrations (every restart does it).
@@ -58,10 +60,17 @@ func TestMigrationsOnExistingData(t *testing.T) {
 	}
 	defer conn.Close()
 
-	for i, m := range []string{"001-base.sql", "002-jobs.sql"} {
-		if err := executeMigration(conn, i+1, m); err != nil {
+	// Only 001 and 002: the schema before the later migrations.
+	early := fstest.MapFS{}
+	for _, m := range []string{"001-base.sql", "002-jobs.sql"} {
+		body, err := migrationFS.ReadFile("migrations/" + m)
+		if err != nil {
 			t.Fatal(err)
 		}
+		early[m] = &fstest.MapFile{Data: body}
+	}
+	if _, err := sqlitedb.Migrate(conn, sqlitedb.Migrations{FS: early, Dir: "."}); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := conn.Exec(`INSERT INTO backends (kind, name, slots, arch, spend_cap_cents)
 		VALUES ('agent', 'mac', 2, 'arm64', 0)`); err != nil {

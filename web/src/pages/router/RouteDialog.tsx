@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, type ReactElement } from "react";
 import { Loader2, Plus, Route as RouteIcon, X } from "lucide-react";
 import { Controller, useFormContext } from "react-hook-form";
 import { z } from "zod";
@@ -39,6 +39,9 @@ const schema = z.object({
 });
 
 type FormValues = z.infer<typeof schema>;
+// The number fields coerce the inputs' strings (z.coerce), so the schema's
+// input type is wider than FormValues; Form wants one type for both.
+const formSchema = schema as unknown as z.ZodType<FormValues, FormValues>;
 
 /** One ordered backend in the rule: the picker's backend plus its slot override. */
 interface BackendRow extends RouterBackend {
@@ -88,7 +91,7 @@ export function RouteDialog({
 }: {
   route?: Route;
   backends: RouterBackend[];
-  trigger?: ReactNode;
+  trigger?: ReactElement;
 }) {
   const editing = route !== undefined;
   const [open, setOpen] = useState(false);
@@ -150,14 +153,16 @@ export function RouteDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpen}>
-      <DialogTrigger asChild>
-        {trigger ?? (
-          <Button>
-            <Plus />
-            Add rule
-          </Button>
-        )}
-      </DialogTrigger>
+      <DialogTrigger
+        render={
+          trigger ?? (
+            <Button>
+              <Plus />
+              Add rule
+            </Button>
+          )
+        }
+      />
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -169,7 +174,7 @@ export function RouteDialog({
           </DialogDescription>
         </DialogHeader>
         <Form
-          schema={schema}
+          schema={formSchema}
           defaultValues={defaultValues}
           onSubmit={async (values) => {
             if (!rows.length) return;

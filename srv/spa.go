@@ -7,9 +7,8 @@ package srv
 import (
 	"io/fs"
 	"net/http"
-	"path"
-	"strings"
 
+	"github.com/ashiknesin/tiny-ci/kit/spa"
 	"github.com/ashiknesin/tiny-ci/web"
 )
 
@@ -19,42 +18,11 @@ const uiNotBuilt = `<!doctype html><meta charset="utf-8"><title>tiny-ci</title>
 <p>Run <code>make build</code> (builds <code>web/</code>, then the Go binary), or
 <code>make dev</code> for the Vite dev server. The API and webhook endpoints work regardless.</p>`
 
+// spaHandler serves the UI through kit/spa. It sets no CSP of its own:
+// handler() sends tiny-ci's on every response.
 func spaHandler(dist fs.FS) http.Handler {
 	if dist == nil {
 		dist = web.Dist()
 	}
-	index, indexErr := fs.ReadFile(dist, "index.html")
-	files := http.FileServerFS(dist)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if name != "" && name != "index.html" {
-			if st, err := fs.Stat(dist, name); err == nil && !st.IsDir() {
-				if strings.HasPrefix(name, "assets/") {
-					// Vite content-hashes everything under assets/.
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				} else {
-					w.Header().Set("Cache-Control", "no-cache")
-				}
-				files.ServeHTTP(w, r)
-				return
-			}
-			if strings.HasPrefix(name, "assets/") {
-				// A stale tab asking for an old chunk: 404, not the HTML shell.
-				http.NotFound(w, r)
-				return
-			}
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		if indexErr != nil {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(uiNotBuilt))
-			return
-		}
-		_, _ = w.Write(index)
-	})
+	return spa.Handler(dist, spa.Options{Name: "tiny-ci", NotBuiltHTML: uiNotBuilt})
 }

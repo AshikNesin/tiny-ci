@@ -15,3 +15,7 @@ web/dist/*
 
 # Dependencies (pnpm install restores them)
 node_modules/
+
+# groot-go sync tool output
+.groot/sync-report.json
+/bin/

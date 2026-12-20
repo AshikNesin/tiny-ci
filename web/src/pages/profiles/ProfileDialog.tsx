@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, type ReactElement } from "react";
 import { Boxes, Loader2, Pencil, Plus } from "lucide-react";
 import { Controller, useFormContext } from "react-hook-form";
 import { z } from "zod";
@@ -42,6 +42,9 @@ const schema = z.object({
 });
 
 type FormValues = z.infer<typeof schema>;
+// The number fields coerce the inputs' strings (z.coerce), so the schema's
+// input type is wider than FormValues; Form wants one type for both.
+const formSchema = schema as unknown as z.ZodType<FormValues, FormValues>;
 
 function ArchSelect() {
   const { control } = useFormContext<FormValues>();
@@ -80,7 +83,7 @@ export function ProfileDialog({
   trigger,
 }: {
   profile?: Profile;
-  trigger?: ReactNode;
+  trigger?: ReactElement;
 }) {
   const editing = profile !== undefined;
   const [open, setOpen] = useState(false);
@@ -117,14 +120,16 @@ export function ProfileDialog({
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        {trigger ?? (
-          <Button>
-            <Plus />
-            Add profile
-          </Button>
-        )}
-      </DialogTrigger>
+      <DialogTrigger
+        render={
+          trigger ?? (
+            <Button>
+              <Plus />
+              Add profile
+            </Button>
+          )
+        }
+      />
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -139,7 +144,7 @@ export function ProfileDialog({
           </DialogDescription>
         </DialogHeader>
         <Form
-          schema={schema}
+          schema={formSchema}
           defaultValues={{
             name: profile?.name ?? "",
             description: profile?.description ?? "",

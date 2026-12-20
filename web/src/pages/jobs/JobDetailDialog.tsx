@@ -89,11 +89,14 @@ function JobDetailBody({ detail }: { detail: JobDetail }) {
           <StatusBadge status="info" label={detail.backend} showDot={false} />
         ) : null}
         {detail.htmlUrl ? (
-          <Button variant="ghost" size="sm" className="ml-auto" asChild>
-            <a href={detail.htmlUrl} target="_blank" rel="noreferrer">
-              <ExternalLink />
-              Open on GitHub
-            </a>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="ml-auto"
+            render={<a href={detail.htmlUrl} target="_blank" rel="noreferrer" />}
+          >
+            <ExternalLink />
+            Open on GitHub
           </Button>
         ) : null}
       </div>

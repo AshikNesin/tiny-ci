@@ -1,13 +1,17 @@
-.PHONY: build web go clean test dev run demo
+# groot.mk (synced from groot-go) adds web, web-dev, go-build, go-vet,
+# go-test and the groot-* sync targets; its `web` replaces the one that
+# was here (same recipe).
+APP := tiny-ci
+include groot.mk
+# groot.mk's first target is web; a bare `make` still builds everything.
+.DEFAULT_GOAL := build
+
+.PHONY: build go clean test dev run demo
 
 # One binary: the React UI (web/) is built first, then embedded by
 # go:embed (web/embed.go). `go build` alone still works — it serves the
 # API and webhook endpoints and shows a "UI not built" page.
 build: web go
-
-web:
-	pnpm --dir web install --frozen-lockfile
-	pnpm --dir web build
 
 go:
 	go build -o tiny-ci ./cmd/tiny-ci
@@ -18,7 +22,7 @@ clean:
 
 test:
 	go test ./...
-	pnpm --dir web typecheck
+	$(PNPM) --dir web typecheck
 
 # Development: Go API on :9700 and Vite (HMR) on :5173, which proxies the
 # API. Open http://localhost:5173.
@@ -28,7 +32,7 @@ run:
 dev:
 	@trap 'kill 0' INT TERM; \
 	$(MAKE) --no-print-directory run & \
-	pnpm --dir web dev & \
+	$(PNPM) --dir web dev & \
 	wait
 
 # A self-contained demo: fake GitHub, fake VMs, an in-process Mac agent

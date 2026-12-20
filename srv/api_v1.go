@@ -17,8 +17,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
+
+	"github.com/ashiknesin/tiny-ci/kit/api"
 )
 
 // writeJSON sends a v1 success envelope.
@@ -54,10 +55,12 @@ type sessionUser struct {
 
 var adminUser = sessionUser{ID: 1, Email: "admin", Name: "Admin"}
 
-// v1 guards a session-only route: same-origin check, session cookie.
+// v1 guards a session-only route: same-origin check (api.SameOrigin: a
+// browser's cross-site write is refused; the session cookie is SameSite=Lax
+// already, this is the second layer), session cookie.
 func (s *Server) v1(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !sameOrigin(r) {
+		if !api.SameOrigin(r) {
 			writeEnvelopeErr(w, http.StatusForbidden, "FORBIDDEN", "cross-site request refused")
 			return
 		}
@@ -72,30 +75,12 @@ func (s *Server) v1(next http.HandlerFunc) http.HandlerFunc {
 // v1Public is v1 without the session requirement (sign-in routes).
 func (s *Server) v1Public(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !sameOrigin(r) {
+		if !api.SameOrigin(r) {
 			writeEnvelopeErr(w, http.StatusForbidden, "FORBIDDEN", "cross-site request refused")
 			return
 		}
 		next(w, r)
 	}
-}
-
-// sameOrigin rejects state-changing requests that a browser marks as
-// cross-site. The session cookie is SameSite=Lax already; this is the
-// second layer (CSRF via top-level navigation, older browsers).
-func sameOrigin(r *http.Request) bool {
-	switch r.Method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return true
-	}
-	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
-		return site == "same-origin" || site == "none"
-	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		return err == nil && u.Host == r.Host
-	}
-	return true // non-browser client: no ambient cookie to abuse
 }
 
 // decodeBody reads a JSON request body into out (limit 1 MB).

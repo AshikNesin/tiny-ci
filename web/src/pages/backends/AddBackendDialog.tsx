@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, type ReactElement } from "react";
 import { Loader2, Plus, Server, Terminal } from "lucide-react";
 import { Controller, useFormContext } from "react-hook-form";
 import { z } from "zod";
@@ -43,6 +43,9 @@ const schema = z
   });
 
 type FormValues = z.infer<typeof schema>;
+// The number fields coerce the inputs' strings (z.coerce), so the schema's
+// input type is wider than FormValues; Form wants one type for both.
+const formSchema = schema as unknown as z.ZodType<FormValues, FormValues>;
 
 function KindSelect() {
   const { control, watch } = useFormContext<FormValues>();
@@ -165,7 +168,7 @@ const DEFAULTS: FormValues = {
  * Add a backend. An agent backend ends on a join code: the dialog switches to
  * showing the command to run on the Mac instead of just closing.
  */
-export function AddBackendDialog({ trigger }: { trigger?: ReactNode }) {
+export function AddBackendDialog({ trigger }: { trigger?: ReactElement }) {
   const [open, setOpen] = useState(false);
   const [joinCode, setJoinCode] = useState<string | null>(null);
 
@@ -204,14 +207,16 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactNode }) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogTrigger asChild>
-        {trigger ?? (
-          <Button>
-            <Plus />
-            Add host
-          </Button>
-        )}
-      </DialogTrigger>
+      <DialogTrigger
+        render={
+          trigger ?? (
+            <Button>
+              <Plus />
+              Add host
+            </Button>
+          )
+        }
+      />
       <DialogContent>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -234,7 +239,7 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactNode }) {
           </div>
         ) : (
           <Form
-            schema={schema}
+            schema={formSchema}
             defaultValues={DEFAULTS}
             onSubmit={async (v) => {
               await create.run({

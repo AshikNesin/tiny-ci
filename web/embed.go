@@ -1,5 +1,5 @@
 // Package web embeds the built React UI (web/dist, produced by `make web`)
-// into the Go binary, so tiny-ci ships as one self-contained file.
+// into the Go binary, so the app ships as one self-contained file.
 package web
 
 import (

@@ -1,7 +1,8 @@
-// RELEASE-HUB OVERRIDE of @groot/shell/pages/settings/sections (skipped by
-// scripts/sync-groot.sh). Groot's default sections (account, passkeys, JSON
-// app settings) need groot's backend; release-hub passes its own sections to
-// <Settings sections={…}> (web/src/pages/settings), so the default is empty.
+// RELEASE-HUB OVERRIDE of @groot/shell/pages/settings/sections (in
+// additional_exclusions of .groot/boilerplate-sync.json). Groot's default
+// sections (account, passkeys, JSON app settings) need groot's backend;
+// release-hub passes its own sections to <Settings sections={…}>
+// (web/src/pages/settings), so the default is empty.
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 
