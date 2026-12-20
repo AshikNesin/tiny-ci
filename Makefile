@@ -3,8 +3,6 @@
 # was here (same recipe).
 APP := tiny-ci
 include groot.mk
-# groot.mk's first target is web; a bare `make` still builds everything.
-.DEFAULT_GOAL := build
 
 .PHONY: build go clean test dev run demo
 
