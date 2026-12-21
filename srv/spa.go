@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 
-	"github.com/ashiknesin/tiny-ci/kit/spa"
+	"github.com/ashiknesin/tiny-ci/groot/core/spa"
 	"github.com/ashiknesin/tiny-ci/web"
 )
 
@@ -18,7 +18,7 @@ const uiNotBuilt = `<!doctype html><meta charset="utf-8"><title>tiny-ci</title>
 <p>Run <code>make build</code> (builds <code>web/</code>, then the Go binary), or
 <code>make dev</code> for the Vite dev server. The API and webhook endpoints work regardless.</p>`
 
-// spaHandler serves the UI through kit/spa. It sets no CSP of its own:
+// spaHandler serves the UI through groot/core/spa. It sets no CSP of its own:
 // handler() sends tiny-ci's on every response.
 func spaHandler(dist fs.FS) http.Handler {
 	if dist == nil {

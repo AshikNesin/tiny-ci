@@ -32,8 +32,9 @@ PRD.md; the conventions come from release-hub (same author).
 ## groot-go
 
 tiny-ci is built on groot-go (the Go twin of groot) and carries its synced
-files: `kit/` (the Go kit; tiny-ci uses `kit/sqlitedb`, `kit/spa` and
-`kit/api.SameOrigin`), `.groot/` (the sync tool), `web/vendor/groot/`,
+files: `groot/` (groot's packages in Go, laid out like groot's workspace:
+`groot/core/*` is `@groot/core/*`; tiny-ci uses `groot/core/sqlitedb`,
+`groot/core/spa` and `groot/core/api.SameOrigin`), `.groot/` (the sync tool), `web/vendor/groot/`,
 `groot.mk` and a few web and docs files. `.groot/patterns.go` owns the list;
 `.groot/boilerplate-sync.json` holds tiny-ci's exclusions (the two
 overrides above). See docs/groot/sync.md.
@@ -42,7 +43,7 @@ overrides above). See docs/groot/sync.md.
   `make groot-check` is the dry run.
 - `make groot-upstream` sends a fix to a synced file back to groot-go as a
   pull request.
-- Don't edit `kit/` or `web/vendor/groot/` except to fix something you
+- Don't edit `groot/` or `web/vendor/groot/` except to fix something you
   will upstream; change behaviour from tiny-ci's own code instead.
 - The Makefile sets `APP := tiny-ci` and includes `groot.mk` (its `web`,
   `web-dev`, `go-build`, `go-vet`, `go-test` and `groot-*` targets).

@@ -5,7 +5,7 @@ import (
 	"embed"
 	"fmt"
 
-	"github.com/ashiknesin/tiny-ci/kit/sqlitedb"
+	"github.com/ashiknesin/tiny-ci/groot/core/sqlitedb"
 )
 
 //go:generate go tool github.com/sqlc-dev/sqlc/cmd/sqlc generate
@@ -13,7 +13,7 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-// Open opens an sqlite database with the kit's pragmas (kit/sqlitedb):
+// Open opens an sqlite database with groot's pragmas (groot/core/sqlitedb):
 // foreign_keys (the ON DELETE CASCADE behind repo deletion), WAL and a
 // busy timeout, applied per pooled connection through the DSN.
 func Open(path string) (*sql.DB, error) {

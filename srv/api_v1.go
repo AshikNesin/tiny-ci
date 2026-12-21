@@ -19,7 +19,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ashiknesin/tiny-ci/kit/api"
+	"github.com/ashiknesin/tiny-ci/groot/core/api"
 )
 
 // writeJSON sends a v1 success envelope.

@@ -7,7 +7,7 @@ import (
 	"testing/fstest"
 
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
-	"github.com/ashiknesin/tiny-ci/kit/sqlitedb"
+	"github.com/ashiknesin/tiny-ci/groot/core/sqlitedb"
 )
 
 // Reopening a database must not re-run migrations (every restart does it).
