@@ -44,6 +44,12 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/agent/join", s.handleAgentJoin)
 	mux.HandleFunc("GET /agent/ws", s.hub.handleAgentWS)
 
+	// Cloud sessions (session key, sessions.go).
+	mux.HandleFunc("GET /session/ws", s.withSessionKey(s.hub.handleSessionWS))
+	mux.HandleFunc("GET /api/session/check", s.withSessionKey(s.handleSessionCheck))
+	mux.HandleFunc("GET /api/session/status", s.withSessionKey(s.handleSessionStatus))
+	mux.HandleFunc("GET /api/session/binary", s.withSessionKey(s.handleSessionBinary))
+
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	})

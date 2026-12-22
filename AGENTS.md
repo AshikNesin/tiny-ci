@@ -27,6 +27,10 @@ PRD.md; the conventions come from release-hub (same author).
   (srv/router.go) is pure and table-tested — keep it that way. Backends
   implement backend.Backend; the JIT config is a secret: never persist or
   log it.
+- Cloud sessions (srv/sessions.go, agent/session*.go, docs/cloud-sessions.md)
+  run a pull request's jobs on its coding agent's machine. Only the
+  session's own repo + branch may ever run there: `sessionOwns` on the
+  server and the hook in agent/session_hook.go both enforce it.
 - srv/dev.go is demo-only code; it must never run in production mode.
 
 ## groot-go

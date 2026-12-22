@@ -45,6 +45,7 @@ type scheduler struct {
 	retry         map[int64]*jobRetry // placement retry state (placement.go)
 	syncing       atomic.Bool         // a requestSync is running
 	cooldownUntil map[int64]time.Time
+	startedAt     time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -68,6 +69,7 @@ func newScheduler(s *Server, hub *agentHub) *scheduler {
 
 func (sc *scheduler) start() {
 	sc.ctx, sc.cancel = context.WithCancel(context.Background())
+	sc.startedAt = time.Now()
 	sc.hub.setScheduler(sc.events)
 	_ = sc.reloadBackends()
 	sc.wg.Add(1)
@@ -104,6 +106,7 @@ func (sc *scheduler) loop() {
 		case <-slow.C:
 			sc.reap()
 			sc.hub.markStaleAgentsOffline(sc.ctx)
+			sc.retireGoneSessions()
 		case <-sync.C:
 			sc.syncGithub()
 		}
@@ -168,7 +171,7 @@ func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) error {
 		GithubJobID: ev.WorkflowJob.ID, RepoID: repo.ID, FullName: repo.FullName,
 		RunID: ev.WorkflowJob.RunID, RunAttempt: ev.WorkflowJob.RunAttempt,
 		JobName: ev.WorkflowJob.Name, HtmlUrl: ev.WorkflowJob.HTMLURL,
-		Labels: string(labels), Profile: profile, QueuedAt: &now,
+		Labels: string(labels), Profile: profile, QueuedAt: &now, HeadSha: ev.WorkflowJob.HeadSHA,
 	})
 	if err != nil {
 		return fmt.Errorf("insert job: %w", err)
@@ -184,21 +187,6 @@ func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) error {
 	// the trust decisions need it, and nothing a job reports does (PRD §7).
 	sc.wakeNow()
 	return nil
-}
-
-// profileFromLabels maps runs-on labels to a profile: `tiny-ci` is the
-// default profile, `tiny-ci-<name>` names one. ok is false when no
-// tiny-ci label is present.
-func profileFromLabels(labels []string) (string, bool) {
-	for _, l := range labels {
-		if l == "tiny-ci" {
-			return "default", true
-		}
-		if strings.HasPrefix(l, "tiny-ci-") {
-			return strings.TrimPrefix(l, "tiny-ci-"), true
-		}
-	}
-	return "", false
 }
 
 // fetchRunContext fills the job's event/fork/branch fields from the
@@ -332,6 +320,10 @@ func (sc *scheduler) withdrawLockedHostRunners(ctx context.Context) {
 // host runner that was already up when the first fork job appeared. If
 // one took such a job, its VM is destroyed at once (the GitHub job then
 // fails). A job whose run context cannot be read is treated as a fork.
+//
+// A cloud session's runner is held to more: only its own pull request's
+// jobs (sessionOwns). The session's runner also refuses others itself
+// before their first step (agent/session_hook.go); this is the second lock.
 func (sc *scheduler) guardHostRunner(jobID int64, runnerName string) {
 	ctx := sc.ctx
 	q := dbgen.New(sc.s.DB)
@@ -339,7 +331,8 @@ func (sc *scheduler) guardHostRunner(jobID int64, runnerName string) {
 	if !ok {
 		return
 	}
-	if b, err := q.GetBackend(ctx, inst.BackendID); err != nil || b.Kind != "agent" {
+	b, err := q.GetBackend(ctx, inst.BackendID)
+	if err != nil || (b.Kind != "agent" && b.Kind != kindSession) {
 		return
 	}
 	job, err := q.GetJob(ctx, jobID)
@@ -377,6 +370,8 @@ func (sc *scheduler) guardHostRunner(jobID int64, runnerName string) {
 	case untrustedFork(job, repo):
 		sc.forkSeen(repo.ID)
 		reason = fmt.Sprintf("fork PR (%s) took a host runner; VM destroyed (fork policy: %s)", job.ForkFullName, repo.ForkPolicy)
+	case b.Kind == kindSession && !sc.ownSessionJob(ctx, job, repo, b.ID):
+		reason = "the job is not from the cloud session's own pull request; its runner was destroyed"
 	default:
 		return
 	}
@@ -410,6 +405,11 @@ func (sc *scheduler) guardHostRunner(jobID int64, runnerName string) {
 			go sc.teardown(job.ID, reason)
 		}
 	}
+}
+
+func (sc *scheduler) ownSessionJob(ctx context.Context, job dbgen.Job, repo dbgen.Repo, backendID int64) bool {
+	sess, err := dbgen.New(sc.s.DB).GetCISession(ctx, backendID)
+	return err == nil && sessionOwns(job, repo, sessionRef{BackendID: backendID, RepoID: sess.RepoID, Branch: sess.Branch})
 }
 
 // jobInProgress is workflow_job: in_progress — GitHub tells us which
@@ -621,6 +621,9 @@ func (sc *scheduler) touchCacheUse(job dbgen.Job) {
 	}
 	ctx := context.Background()
 	q := dbgen.New(sc.s.DB)
+	if b, err := q.GetBackend(ctx, *job.BackendID); err == nil && b.Kind == kindSession {
+		return // its disk goes with the session: there is no cache to track
+	}
 	_ = q.CreateCacheIfMissing(ctx, dbgen.CreateCacheIfMissingParams{RepoID: job.RepoID, BackendID: *job.BackendID, Location: "cache"})
 	c, err := q.GetCache(ctx, dbgen.GetCacheParams{RepoID: job.RepoID, BackendID: *job.BackendID})
 	if err != nil {
@@ -791,11 +794,15 @@ func (sc *scheduler) place() {
 			go sc.fetchRunContext(job)
 			sc.setJobNote(ctx, q, job, a.State, a.Note)
 		case actRoute:
-			routeID, backendID := a.RuleID, a.BackendID
+			backendID := a.BackendID
+			var routeID *int64 // nil: a session, not a rule
+			if a.RuleID != 0 {
+				routeID = &a.RuleID
+			}
 			if !sc.move(ctx, job.ID, jobMove{
 				From: job.State, To: "provisioning", Event: "routed to " + pass.backendName(a.BackendID),
 				Set: func(q *dbgen.Queries) error {
-					return q.SetJobRoute(ctx, dbgen.SetJobRouteParams{BackendID: &backendID, RouteID: &routeID, ID: job.ID})
+					return q.SetJobRoute(ctx, dbgen.SetJobRouteParams{BackendID: &backendID, RouteID: routeID, ID: job.ID})
 				},
 			}) {
 				continue // completed or cancelled since the pass read it: no VM
@@ -904,7 +911,8 @@ func (sc *scheduler) loadBackendSnapshots(ctx context.Context, occupied map[int6
 		// agent's own count (agent.json) can only lower it, so a Mac is
 		// never sent more VMs than its owner configured on the machine.
 		slots := int(row.Slots)
-		if row.Kind == "agent" && agentOnline(row.ID) {
+		dialsIn := row.Kind == "agent" || row.Kind == kindSession
+		if dialsIn && agentOnline(row.ID) {
 			if hubSlots, _, _, _ := sc.hub.AgentSnapshot(row.ID); hubSlots > 0 && hubSlots < slots {
 				slots = hubSlots
 			}
@@ -914,7 +922,7 @@ func (sc *scheduler) loadBackendSnapshots(ctx context.Context, occupied map[int6
 		// an agent backend with no agent online is unhealthy too. The
 		// stored health_state is dashboard display, not a routing gate.
 		unhealthy := (row.ConsecutiveFailures >= healthFlunk && now.Before(cooldowns[row.ID])) ||
-			(row.Kind == "agent" && !agentOnline(row.ID))
+			(dialsIn && !agentOnline(row.ID))
 		spendOK := true
 		if row.SpendCapCents > 0 && row.SpendCents >= row.SpendCapCents {
 			spendOK = false
@@ -924,7 +932,7 @@ func (sc *scheduler) loadBackendSnapshots(ctx context.Context, occupied map[int6
 			Enabled:   row.Enabled != 0,
 			Unhealthy: unhealthy,
 			FreeSlots: slots - occupied[row.ID],
-			PublicOK:  row.Kind != "agent",
+			PublicOK:  row.Kind == "exedev",
 			SpendOK:   spendOK,
 		}
 	}
@@ -972,7 +980,8 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	_ = q.SetInstanceExternalID(ctx, dbgen.SetInstanceExternalIDParams{ExternalID: name, ID: instanceID})
 
 	// 2. Mint the one-job runner credential (repo-scoped, PRD §4 step 3).
-	runnerID, jit, err := sc.s.mintJITRunner(ctx, repo.InstallationID, repo.Owner, repo.Name, name, tinyCILabel(job.Profile))
+	label, _ := runnerLabel(job)
+	runnerID, jit, err := sc.s.mintJITRunner(ctx, repo.InstallationID, repo.Owner, repo.Name, name, label)
 	if err != nil {
 		_ = q.MarkInstanceDestroyed(ctx, dbgen.MarkInstanceDestroyedParams{DestroyedAt: timePtrNow(), ID: instanceID})
 		sc.provisionFailed(job.ID, backendID, "mint JIT runner: "+err.Error())
@@ -1244,14 +1253,6 @@ func (sc *scheduler) clearBackendFailure(backendID int64) {
 	})
 }
 
-// tinyCILabel: the runs-on label that matches this profile.
-func tinyCILabel(profile string) string {
-	if profile == "default" {
-		return "tiny-ci"
-	}
-	return "tiny-ci-" + profile
-}
-
 // provisioningNow: is a provision goroutine in this process working on
 // the job? (exe.dev may take minutes; only an interrupted provision —
 // after a restart — is stuck.)
@@ -1509,6 +1510,8 @@ func (sc *scheduler) onHubEvent(ev hubEvent) {
 			})
 		}
 		sc.wakeNow()
+	case "bye":
+		sc.retireSession(ev.BackendID, "stopped")
 	case "exited":
 		q := dbgen.New(sc.s.DB)
 		inst, err := q.GetInstanceByExternal(ctx, dbgen.GetInstanceByExternalParams{

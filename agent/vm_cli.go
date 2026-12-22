@@ -82,6 +82,8 @@ type cliTool struct {
 	// ownedOnly makes Destroy refuse ids that list does not return. Set
 	// where the tool is shared with the user's own containers.
 	ownedOnly bool
+	// noRefresh keeps a present image as it is (see refreshEvery).
+	noRefresh bool
 }
 
 type cliManager struct {
@@ -322,7 +324,7 @@ func (m *cliManager) ensureImage(ctx context.Context, image, arch string) (strin
 	cancel()
 	if have := strings.TrimSpace(string(out)); err == nil && have != "" && (want == "" || have == want) {
 		m.mu.Lock()
-		if time.Since(m.pulled[image+"@"+have]) > refreshEvery {
+		if !m.tool.noRefresh && time.Since(m.pulled[image+"@"+have]) > refreshEvery {
 			m.startPull(image, have)
 		}
 		m.mu.Unlock()

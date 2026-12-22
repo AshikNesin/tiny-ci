@@ -30,6 +30,7 @@ type placementPass struct {
 	repoSlots map[int64]int
 	profiles  map[string]dbgen.Profile
 	repos     map[int64]dbgen.Repo
+	sessions  []sessionRef // live cloud sessions (sessions.go)
 	now       time.Time
 }
 
@@ -54,7 +55,7 @@ type placementAction struct {
 	State     string
 	Note      string
 	BackendID int64
-	RuleID    int64
+	RuleID    int64 // 0: placed in a cloud session, not by a rule
 }
 
 func note(state, msg string) placementAction {
@@ -124,6 +125,10 @@ func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
 	if job.WaitingSince != nil {
 		waitingSince = *job.WaitingSince
 	}
+	// The pull request's own cloud session comes before the rules.
+	if a, ok := p.sessionAction(job, repo, profile.Arch, waitingSince); ok {
+		return a
+	}
 	d := route(routeInput{
 		Job: jobForRoute{
 			RepoFullName: job.FullName, Visibility: repo.Visibility,
@@ -148,10 +153,12 @@ func (p *placementPass) reserve(job dbgen.Job, backendID, ruleID int64) {
 		b.FreeSlots--
 		p.backends[backendID] = b
 	}
-	if p.ruleUsage[ruleID] == nil {
-		p.ruleUsage[ruleID] = map[int64]int{}
+	if ruleID != 0 {
+		if p.ruleUsage[ruleID] == nil {
+			p.ruleUsage[ruleID] = map[int64]int{}
+		}
+		p.ruleUsage[ruleID][backendID]++
 	}
-	p.ruleUsage[ruleID][backendID]++
 	p.repoSlots[job.RepoID]++
 }
 
@@ -205,6 +212,9 @@ func (sc *scheduler) loadPlacementPass(ctx context.Context, q *dbgen.Queries) (*
 			p.ruleUsage[*j.RouteID][*j.BackendID]++
 		}
 	}
+	// Sessions before backends: one attached in between is then missing
+	// from p.sessions, never matched without its snapshot.
+	p.sessions = sc.loadSessions(ctx, q)
 	p.backends = sc.loadBackendSnapshots(ctx, occupied)
 	if rows, err := q.ListProfiles(ctx); err == nil {
 		for _, pr := range rows {

@@ -100,7 +100,8 @@ UPDATE repos SET default_branch = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
 -- name: UpdateRepoSettings :exec
 UPDATE repos SET
     fork_policy = ?, allow_host = ?, cache_write_branches = ?,
-    allowed_profiles = ?, concurrency_limit = ?, updated_at = CURRENT_TIMESTAMP
+    allowed_profiles = ?, concurrency_limit = ?, allow_sessions = ?,
+    updated_at = CURRENT_TIMESTAMP
 WHERE id = ?;
 
 -- MarkRepoForkSeen stamps the first fork PR job seen in a repo; rows is 1
@@ -135,8 +136,16 @@ SELECT * FROM backends WHERE id = ?;
 -- name: GetBackendByName :one
 SELECT * FROM backends WHERE name = ?;
 
+-- Every backend that can take a job: ended sessions keep their row (old
+-- jobs name it) but are disabled for good, and left out here.
 -- name: ListBackends :many
-SELECT * FROM backends ORDER BY id;
+SELECT * FROM backends WHERE NOT (kind = 'session' AND enabled = 0) ORDER BY id;
+
+-- name: ListBackendNames :many
+SELECT id, name FROM backends;
+
+-- name: SetBackendEnabled :exec
+UPDATE backends SET enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;
 
 -- name: UpdateBackend :exec
 UPDATE backends SET
@@ -184,6 +193,52 @@ UPDATE agents SET online = 0 WHERE last_seen_at IS NOT NULL AND last_seen_at < ?
 
 -- name: DeleteAgent :exec
 DELETE FROM agents WHERE id = ?;
+
+-- session keys and CI sessions (srv/sessions.go)
+
+-- name: CreateSessionKey :execresult
+INSERT INTO session_keys (name, key_hash, repo_ids) VALUES (?, ?, ?);
+
+-- name: GetSessionKeyByHash :one
+SELECT * FROM session_keys WHERE key_hash = ? AND revoked_at IS NULL;
+
+-- name: ListSessionKeys :many
+SELECT * FROM session_keys WHERE revoked_at IS NULL ORDER BY id;
+
+-- name: TouchSessionKey :exec
+UPDATE session_keys SET last_used_at = ? WHERE id = ?;
+
+-- name: RevokeSessionKey :execrows
+UPDATE session_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL;
+
+-- name: CreateCISession :exec
+INSERT INTO ci_sessions (backend_id, client_id, key_id, repo_id, branch, host, version, last_seen_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetCISessionByClient :one
+SELECT * FROM ci_sessions WHERE client_id = ?;
+
+-- name: GetCISession :one
+SELECT * FROM ci_sessions WHERE backend_id = ?;
+
+-- name: ListLiveCISessions :many
+SELECT * FROM ci_sessions WHERE ended_at IS NULL ORDER BY backend_id;
+
+-- name: ResumeCISession :exec
+UPDATE ci_sessions SET ended_at = NULL, version = ?, last_seen_at = ? WHERE backend_id = ?;
+
+-- name: TouchCISession :exec
+UPDATE ci_sessions SET last_seen_at = ? WHERE backend_id = ?;
+
+-- name: EndCISession :execrows
+UPDATE ci_sessions SET ended_at = ? WHERE backend_id = ? AND ended_at IS NULL;
+
+-- Ended sessions that still have a live VM row: a job whose VM came up
+-- while its session was ending.
+-- name: ListEndedSessionsWithInstances :many
+SELECT DISTINCT s.backend_id FROM ci_sessions s
+JOIN instances i ON i.backend_id = s.backend_id
+WHERE s.ended_at IS NOT NULL AND i.state != 'destroyed';
 
 -- join codes
 

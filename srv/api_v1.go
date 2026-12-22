@@ -129,6 +129,11 @@ func (s *Server) v1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/backends/{id}", s.v1(s.handleV1DeleteBackend))
 	mux.HandleFunc("POST /api/v1/backends/{id}/join-code", s.v1(s.handleV1JoinCode))
 
+	// Cloud sessions.
+	mux.HandleFunc("GET /api/v1/sessions", s.v1(s.handleV1Sessions))
+	mux.HandleFunc("POST /api/v1/session-keys", s.v1(s.handleV1CreateSessionKey))
+	mux.HandleFunc("DELETE /api/v1/session-keys/{id}", s.v1(s.handleV1RevokeSessionKey))
+
 	// Profiles.
 	mux.HandleFunc("GET /api/v1/profiles", s.v1(s.handleV1Profiles))
 	mux.HandleFunc("POST /api/v1/profiles", s.v1(s.handleV1CreateProfile))

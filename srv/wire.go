@@ -211,6 +211,41 @@ func toBackendRow(b dbgen.Backend, inUse int64, agents []dbgen.Agent) backendRow
 	return out
 }
 
+// ---- cloud sessions ----
+
+// sessionRow is CloudSession.
+type sessionRow struct {
+	ID         int64     `json:"id"`
+	Repo       string    `json:"repo"`
+	Branch     string    `json:"branch"`
+	Host       string    `json:"host"`
+	KeyName    string    `json:"keyName"`
+	Online     bool      `json:"online"`
+	Busy       bool      `json:"busy"`
+	AttachedAt time.Time `json:"attachedAt"`
+	LastSeenAt time.Time `json:"lastSeenAt"`
+}
+
+// sessionKeyRow is SessionKey. The key itself is only ever in the answer
+// to its creation.
+type sessionKeyRow struct {
+	ID         int64      `json:"id"`
+	Name       string     `json:"name"`
+	Repos      []string   `json:"repos"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	LastUsedAt *time.Time `json:"lastUsedAt"`
+}
+
+func toSessionKeyRow(k dbgen.SessionKey, repoNames map[int64]string) sessionKeyRow {
+	repos := []string{}
+	for _, id := range keyRepoIDs(k) {
+		if name, ok := repoNames[id]; ok {
+			repos = append(repos, name)
+		}
+	}
+	return sessionKeyRow{ID: k.ID, Name: k.Name, Repos: repos, CreatedAt: k.CreatedAt, LastUsedAt: k.LastUsedAt}
+}
+
 // ---- profiles ----
 
 // profileRow is Profile.
@@ -269,6 +304,7 @@ type repoRow struct {
 	Visibility         string   `json:"visibility"`
 	ForkPolicy         string   `json:"forkPolicy"`
 	AllowHost          bool     `json:"allowHost"`
+	AllowSessions      bool     `json:"allowSessions"`
 	CacheWriteBranches []string `json:"cacheWriteBranches"`
 	AllowedProfiles    []string `json:"allowedProfiles"`
 	ConcurrencyLimit   int64    `json:"concurrencyLimit"`
@@ -294,7 +330,7 @@ func toRepoRow(rp dbgen.Repo) repoRow {
 	}
 	return repoRow{
 		ID: rp.ID, FullName: rp.FullName, Visibility: rp.Visibility,
-		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost != 0,
+		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost != 0, AllowSessions: rp.AllowSessions != 0,
 		CacheWriteBranches: branches, AllowedProfiles: profiles,
 		ConcurrencyLimit: rp.ConcurrencyLimit, DefaultBranch: rp.DefaultBranch,
 		ForkSeenAt: rp.ForkSeenAt, UpdatedAt: rp.UpdatedAt,

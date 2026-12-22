@@ -155,7 +155,7 @@ func (s *Server) setConfig(ctx context.Context, key, value string) error {
 
 func (s *Server) backendNames(ctx context.Context) map[int64]string {
 	names := map[int64]string{}
-	rows, err := dbgen.New(s.DB).ListBackends(ctx)
+	rows, err := dbgen.New(s.DB).ListBackendNames(ctx)
 	if err != nil {
 		return names
 	}
@@ -238,6 +238,9 @@ func (s *Server) handleV1Routes(w http.ResponseWriter, r *http.Request) {
 	brief := []routerBackendRow{}
 	backends, _ := q.ListBackends(r.Context())
 	for _, b := range backends {
+		if b.Kind == kindSession {
+			continue // never a rule's host
+		}
 		brief = append(brief, routerBackendRow{ID: b.ID, Name: b.Name, Kind: b.Kind, Arch: b.Arch, Slots: b.Slots})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"routes": rows, "backends": brief})
@@ -450,6 +453,9 @@ func (s *Server) handleV1Backends(w http.ResponseWriter, r *http.Request) {
 	agents, _ := q.ListAgents(r.Context())
 	out := make([]backendRow, 0, len(rows))
 	for _, b := range rows {
+		if b.Kind == kindSession {
+			continue // listed by /sessions
+		}
 		out = append(out, toBackendRow(b, inUse[b.ID], agents))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"backends": out})
@@ -560,7 +566,7 @@ func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 	}
 	q := dbgen.New(s.DB)
 	b, err := q.GetBackend(r.Context(), id)
-	if err != nil {
+	if err != nil || b.Kind == kindSession {
 		writeErr(w, http.StatusNotFound, "no such host")
 		return
 	}
@@ -661,7 +667,7 @@ func (s *Server) handleV1DeleteBackend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := q.GetBackend(r.Context(), id)
-	if err != nil {
+	if err != nil || b.Kind == kindSession {
 		writeErr(w, http.StatusNotFound, "no such host")
 		return
 	}
@@ -784,7 +790,8 @@ func (s *Server) handleV1CreateProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func validProfileName(name string) bool {
-	if len(name) > 40 || name == "" {
+	// "…-pr-7" would read as a pull request label (labels.go).
+	if len(name) > 40 || name == "" || prSuffixRE.MatchString(name) {
 		return false
 	}
 	for _, c := range name {
@@ -794,6 +801,8 @@ func validProfileName(name string) bool {
 	}
 	return true
 }
+
+func pathID(r *http.Request) (int64, error) { return strconv.ParseInt(r.PathValue("id"), 10, 64) }
 
 func orDefault(v *int64, def int64) int64 {
 	if v != nil && *v > 0 {
@@ -968,6 +977,7 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ForkPolicy         *string  `json:"forkPolicy"`
 		AllowHost          *bool    `json:"allowHost"`
+		AllowSessions      *bool    `json:"allowSessions"`
 		CacheWriteBranches []string `json:"cacheWriteBranches"`
 		AllowedProfiles    []string `json:"allowedProfiles"`
 		ConcurrencyLimit   *int64   `json:"concurrencyLimit"`
@@ -998,6 +1008,12 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 			rp.AllowHost = 0
 		}
 	}
+	if in.AllowSessions != nil {
+		rp.AllowSessions = 0
+		if *in.AllowSessions {
+			rp.AllowSessions = 1
+		}
+	}
 	if in.CacheWriteBranches != nil {
 		raw, _ := json.Marshal(in.CacheWriteBranches)
 		rp.CacheWriteBranches = string(raw)
@@ -1012,7 +1028,7 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 	if err := q.UpdateRepoSettings(r.Context(), dbgen.UpdateRepoSettingsParams{
 		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost,
 		CacheWriteBranches: rp.CacheWriteBranches, AllowedProfiles: rp.AllowedProfiles,
-		ConcurrencyLimit: rp.ConcurrencyLimit, ID: rp.ID,
+		ConcurrencyLimit: rp.ConcurrencyLimit, AllowSessions: rp.AllowSessions, ID: rp.ID,
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return

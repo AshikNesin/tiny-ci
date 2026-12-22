@@ -40,6 +40,9 @@ const (
 	demoWebhookSecret = "demo-webhook-secret"
 	demoAgentToken    = "tci_agent_demo0000000000000000000000000000"
 	demoAdminPassword = "demo-password"
+	demoSessionKey    = "tcs_demo0000000000000000000000000000000000"
+	demoSessionID     = "de30000000000000000000000000de30"
+	demoSessionBranch = "claude/fix-login"
 )
 
 // demoDBKey marks a database the demo created (config table).
@@ -148,6 +151,20 @@ func (s *Server) startDemo() error {
 		}
 	}()
 
+	// A coding agent's cloud session on release-hub, the same way.
+	if err := seedDemoSession(q); err != nil {
+		return err
+	}
+	session := agent.New(agent.Config{
+		Server: internal.URL, Token: demoSessionKey, Name: "claude-cloud", Slots: 1,
+		Session: &agent.SessionInfo{ID: demoSessionID, Repo: demoSessionRepo.Owner + "/" + demoSessionRepo.Name, Branch: demoSessionBranch},
+	}, agent.NewFakeManager())
+	go func() {
+		if err := session.Run(context.Background()); err != nil {
+			slog.Warn("demo: session stopped", "error", err)
+		}
+	}()
+
 	// 5. History + the simulator.
 	if err := seedDemoHistory(s.DB); err != nil {
 		return err
@@ -155,6 +172,29 @@ func (s *Server) startDemo() error {
 	go runDemoSimulator(s, mux, fakeGH)
 	slog.Info("demo mode: fake GitHub + fake VMs; sign in with password " + demoAdminPassword)
 	return nil
+}
+
+var demoSessionRepo = demoRepos[1]
+
+func seedDemoSession(q *dbgen.Queries) error {
+	ctx := context.Background()
+	repo, err := q.GetRepo(ctx, demoSessionRepo.ID)
+	if err != nil {
+		return err
+	}
+	if err := q.UpdateRepoSettings(ctx, dbgen.UpdateRepoSettingsParams{
+		ForkPolicy: repo.ForkPolicy, AllowHost: repo.AllowHost, CacheWriteBranches: repo.CacheWriteBranches,
+		AllowedProfiles: repo.AllowedProfiles, ConcurrencyLimit: repo.ConcurrencyLimit, AllowSessions: 1, ID: repo.ID,
+	}); err != nil {
+		return err
+	}
+	if _, err := q.GetSessionKeyByHash(ctx, hashToken(demoSessionKey)); err == nil {
+		return nil // seeded by an earlier run
+	}
+	_, err = q.CreateSessionKey(ctx, dbgen.CreateSessionKeyParams{
+		Name: "Claude cloud", KeyHash: hashToken(demoSessionKey), RepoIds: fmt.Sprintf("[%d]", repo.ID),
+	})
+	return err
 }
 
 func seedDemoConfig(q *dbgen.Queries) error {
@@ -468,7 +508,12 @@ func simulateJob(s *Server, mux *http.ServeMux, gh *fakeGithub, jobID int64, job
 		labels = append(labels, "tiny-ci-large")
 	}
 	runID := jobID - 800000
-	if fork {
+	// Some of release-hub's jobs are the cloud session's pull request.
+	session := repo.ID == demoSessionRepo.ID && rand.IntN(3) == 0
+	if session {
+		branch, labels = demoSessionBranch, []string{"tiny-ci-pr-42"}
+		gh.addRun(runID, fakeRun{Event: "pull_request", HeadBranch: branch})
+	} else if fork {
 		gh.addRun(runID, fakeRun{Event: "pull_request", HeadBranch: branch, HeadRepo: "stranger/" + repo.Name})
 	} else {
 		gh.addRun(runID, fakeRun{Event: "push", HeadBranch: branch})

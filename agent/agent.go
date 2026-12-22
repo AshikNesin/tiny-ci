@@ -8,8 +8,13 @@ package agent
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	neturl "net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +35,17 @@ type Config struct {
 	Slots  int    `json:"slots"`  // concurrent VM slots on this machine
 	// VMTool is "auto" (default), "container" or "orbstack".
 	VMTool string `json:"vm_tool,omitempty"`
+	// Session makes this a cloud session (session.go) instead of a Mac.
+	Session *SessionInfo `json:"-"`
+	// OnConnect, when set, is told of every connection made or lost.
+	OnConnect func(connected bool) `json:"-"`
+}
+
+// SessionInfo says which pull request a cloud session serves.
+type SessionInfo struct {
+	ID     string // random, kept across reconnects
+	Repo   string
+	Branch string
 }
 
 // VMManager is what actually runs job VMs on the machine.
@@ -70,7 +86,14 @@ func New(cfg Config, vm VMManager) *Agent {
 func (a *Agent) Run(ctx context.Context) error {
 	backoff := time.Second
 	for {
-		if err := a.serveOnce(ctx); err != nil && ctx.Err() == nil {
+		err := a.serveOnce(ctx)
+		if a.cfg.OnConnect != nil {
+			a.cfg.OnConnect(false)
+		}
+		if refused := (*refusedError)(nil); errors.As(err, &refused) && a.cfg.Session != nil {
+			return err // a revoked key or a repo switched off: asking again will not help
+		}
+		if err != nil && ctx.Err() == nil {
 			slog.Warn("agent: connection lost, reconnecting", "error", err, "in", backoff)
 		}
 		select {
@@ -87,12 +110,23 @@ func (a *Agent) serveOnce(ctx context.Context) error {
 	url = strings.TrimRight(url, "/")
 	url = strings.Replace(url, "https://", "wss://", 1)
 	url = strings.Replace(url, "http://", "ws://", 1)
-	url += "/agent/ws"
+	path := "/agent/ws"
+	if s := a.cfg.Session; s != nil {
+		path = "/session/ws?" + neturl.Values{
+			"id": {s.ID}, "repo": {s.Repo}, "branch": {s.Branch},
+			"host": {a.cfg.Name}, "version": {Version}, "arch": {runtime.GOARCH},
+		}.Encode()
+	}
+	url += path
 
-	conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+	conn, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{
 		HTTPHeader: authHeader(a.cfg.Token),
 	})
 	if err != nil {
+		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && a.cfg.Session != nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			return &refusedError{status: resp.StatusCode, msg: strings.TrimSpace(string(body))}
+		}
 		return fmt.Errorf("dial %s: %w", url, err)
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "bye")
@@ -107,10 +141,19 @@ func (a *Agent) serveOnce(ctx context.Context) error {
 		return err
 	}
 
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	if a.cfg.OnConnect != nil {
+		a.cfg.OnConnect(true)
+	}
+
 	for {
+		readCtx, cancel := ctx, func() {}
+		if a.cfg.Session != nil {
+			// The control plane pings every 20 s. A cloud machine is paused
+			// and resumed, after which a dead connection can look alive.
+			readCtx, cancel = context.WithTimeout(ctx, readSilence)
+		}
 		_, data, err := conn.Read(readCtx)
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -121,6 +164,22 @@ func (a *Agent) serveOnce(ctx context.Context) error {
 		}
 		a.handleFrame(ctx, f)
 	}
+}
+
+// Bye tells the control plane this session is over, so its jobs move on
+// at once.
+func (a *Agent) Bye() { _ = a.send(backend.Frame{Type: "bye"}) }
+
+const readSilence = 90 * time.Second
+
+// refusedError is the control plane saying no, as opposed to being away.
+type refusedError struct {
+	status int
+	msg    string
+}
+
+func (e *refusedError) Error() string {
+	return fmt.Sprintf("tiny-ci refused (%d): %s", e.status, e.msg)
 }
 
 func (a *Agent) setConn(c *websocket.Conn) {

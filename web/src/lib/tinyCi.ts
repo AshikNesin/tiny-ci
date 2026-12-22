@@ -4,6 +4,7 @@ import type {
   Backend,
   BackendInput,
   CacheRow,
+  CloudSession,
   GithubStatus,
   Job,
   JobDetail,
@@ -15,6 +16,8 @@ import type {
   Route,
   RouteInput,
   RouterBackend,
+  SessionKey,
+  SessionKeyInput,
 } from "./types";
 
 /**
@@ -57,6 +60,11 @@ export interface BackendResponse {
  */
 export type BackendPatch = Partial<BackendInput> & { enabled?: boolean };
 
+export interface SessionsResponse {
+  sessions: CloudSession[];
+  keys: SessionKey[];
+}
+
 export interface GithubStatusResponse {
   status: GithubStatus;
 }
@@ -70,6 +78,7 @@ export const keys = {
   job: (id: number) => ["jobs", id] as const,
   router: ["router"] as const,
   backends: ["backends"] as const,
+  sessions: ["sessions"] as const,
   profiles: ["profiles"] as const,
   caches: ["caches"] as const,
   repos: ["repos"] as const,
@@ -99,6 +108,13 @@ export const tinyCi = {
     apiClient.patch<{ ok: boolean }>(`/backends/${id}`, input),
   deleteBackend: (id: number) => apiClient.delete(`/backends/${id}`),
   newJoinCode: (id: number) => apiClient.post<{ code: string }>(`/backends/${id}/join-code`),
+
+  // ---- cloud sessions ----
+  listSessions: () => apiClient.get<SessionsResponse>("/sessions"),
+  /** The answer is the only time the key itself is sent. */
+  createSessionKey: (input: SessionKeyInput) =>
+    apiClient.post<{ key: string }>("/session-keys", input),
+  revokeSessionKey: (id: number) => apiClient.delete(`/session-keys/${id}`),
 
   // ---- profiles ----
   listProfiles: () => apiClient.get<{ profiles: Profile[] }>("/profiles"),
@@ -151,6 +167,9 @@ export const useRouter = () =>
 
 export const useBackends = () =>
   useQuery({ queryKey: keys.backends, queryFn: tinyCi.listBackends, refetchInterval: 5000 });
+
+export const useSessions = () =>
+  useQuery({ queryKey: keys.sessions, queryFn: tinyCi.listSessions, refetchInterval: 5000 });
 
 export const useProfiles = () =>
   useQuery({ queryKey: keys.profiles, queryFn: tinyCi.listProfiles, refetchInterval: 15000 });
