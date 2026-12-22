@@ -17,23 +17,26 @@ import (
 
 // jobRow is Job.
 type jobRow struct {
-	ID          int64      `json:"id"`
-	GithubJobID int64      `json:"githubJobId"`
-	Repo        string     `json:"repo"`
-	RunID       int64      `json:"runId"`
-	JobName     string     `json:"jobName"`
-	Profile     string     `json:"profile"`
-	State       string     `json:"state"`
-	Note        string     `json:"note"`
-	Backend     *string    `json:"backend"`
-	RunnerName  string     `json:"runnerName"`
-	Conclusion  string     `json:"conclusion"`
-	CacheMode   string     `json:"cacheMode"`
-	CacheHit    *bool      `json:"cacheHit"` // null: no cache mounted yet
-	QueuedAt    *time.Time `json:"queuedAt"`
-	StartedAt   *time.Time `json:"startedAt"`
-	FinishedAt  *time.Time `json:"finishedAt"`
-	HtmlUrl     string     `json:"htmlUrl"`
+	ID           int64      `json:"id"`
+	GithubJobID  int64      `json:"githubJobId"`
+	Repo         string     `json:"repo"`
+	RunID        int64      `json:"runId"`
+	JobName      string     `json:"jobName"`
+	Profile      string     `json:"profile"`
+	State        string     `json:"state"`
+	Note         string     `json:"note"`
+	Backend      *string    `json:"backend"`
+	RunnerName   string     `json:"runnerName"`
+	Conclusion   string     `json:"conclusion"`
+	CacheMode    string     `json:"cacheMode"`
+	CacheHit     *bool      `json:"cacheHit"` // null: no cache mounted yet
+	QueuedAt     *time.Time `json:"queuedAt"`
+	StartedAt    *time.Time `json:"startedAt"`
+	FinishedAt   *time.Time `json:"finishedAt"`
+	HtmlUrl      string     `json:"htmlUrl"`
+	HeadBranch   string     `json:"headBranch"`
+	Event        string     `json:"event"`
+	ForkFullName string     `json:"forkFullName"`
 }
 
 // jobStatsRow is JobStats.
@@ -64,14 +67,11 @@ type instanceRow struct {
 // jobDetailRow is JobDetail (which extends Job).
 type jobDetailRow struct {
 	jobRow
-	Labels       []string      `json:"labels"`
-	BackendID    *int64        `json:"backendId"`
-	HeadBranch   string        `json:"headBranch"`
-	Event        string        `json:"event"`
-	ForkFullName string        `json:"forkFullName"`
-	Attempts     int64         `json:"attempts"`
-	Instance     *instanceRow  `json:"instance"`
-	Events       []jobEventRow `json:"events"`
+	Labels    []string      `json:"labels"`
+	BackendID *int64        `json:"backendId"`
+	Attempts  int64         `json:"attempts"`
+	Instance  *instanceRow  `json:"instance"`
+	Events    []jobEventRow `json:"events"`
 }
 
 // intBoolPtr turns a nullable SQLite 0/1 into the wire's boolean | null.
@@ -96,6 +96,7 @@ func toJobRow(j dbgen.Job, backendNames map[int64]string) jobRow {
 		Backend: backend, RunnerName: j.RunnerName, Conclusion: j.Conclusion,
 		CacheMode: j.CacheMode, CacheHit: intBoolPtr(j.CacheHit), QueuedAt: j.QueuedAt,
 		StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, HtmlUrl: j.HtmlUrl,
+		HeadBranch: j.HeadBranch, Event: j.Event, ForkFullName: j.ForkFullName,
 	}
 }
 
@@ -115,7 +116,6 @@ func toJobDetail(j dbgen.Job, backendNames map[int64]string, inst *dbgen.Instanc
 	}
 	return jobDetailRow{
 		jobRow: toJobRow(j, backendNames), Labels: labels, BackendID: j.BackendID,
-		HeadBranch: j.HeadBranch, Event: j.Event, ForkFullName: j.ForkFullName,
 		Attempts: j.Attempts, Instance: ir, Events: evs,
 	}
 }

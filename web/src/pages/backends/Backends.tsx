@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { KeyRound, Loader2, RotateCcw, Server, Trash2, Unplug } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Link2, Loader2, MoreHorizontal, RotateCcw, Server, Settings2, Trash2, Unplug } from "lucide-react";
 import { Alert, AlertDescription } from "@groot/ui/alert";
 import { Button } from "@groot/ui/button";
 import {
@@ -7,25 +7,36 @@ import {
   CardAction,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
 } from "@groot/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@groot/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@groot/ui/dropdown-menu";
 import { EmptyState, ErrorState } from "@groot/ui/empty-state";
 import { Input } from "@groot/ui/input";
 import { Label } from "@groot/ui/label";
 import { SkeletonCard } from "@groot/ui/loading-skeleton";
 import { StatusBadge } from "@groot/ui/status-badge";
-import { DataField, DataFields } from "@groot/ui/display";
 import { Text } from "@groot/ui/typography";
 import { cn } from "@groot/ui/lib/utils";
 import { PageLayout } from "@groot/shell/components/layout/PageLayout";
-import { Section } from "@groot/shell/components/layout/Section";
 import { useAction } from "@groot/shell/lib/feedback";
 import { keys, tinyCi, useBackends } from "@/lib/tinyCi";
 import { Switch } from "@/components/switch";
 import { ProgressBar } from "@/components/progress";
-import { ArchBadge, BackendKindBadge } from "@/components/badges";
+import { SlotMeter } from "@/components/SlotMeter";
 import { formatCents, fromNow } from "@/lib/format";
 import type { AgentInfo, Backend } from "@/lib/types";
 import { AddBackendDialog, JoinCommand } from "./AddBackendDialog";
@@ -51,15 +62,15 @@ export function Backends() {
   return (
     <PageLayout
       title="Hosts"
-      description="Where job VMs are booted: exe.dev sandboxes and Mac minis running the agent."
+      description="The machines that run your jobs: exe.dev, your Macs, and cloud sessions attached for their own pull request."
       actions={<AddBackendDialog />}
       maxWidth="6xl"
     >
       {isLoading ? (
-        <>
+        <div className="grid gap-6 lg:grid-cols-2">
           <SkeletonCard />
           <SkeletonCard />
-        </>
+        </div>
       ) : isError ? (
         <Card className="p-0">
           <ErrorState
@@ -83,7 +94,11 @@ export function Backends() {
           />
         </Card>
       ) : (
-        backends.map((backend) => <BackendCard key={backend.id} backend={backend} />)
+        <div className="grid items-start gap-6 lg:grid-cols-2">
+          {backends.map((backend) => (
+            <BackendCard key={backend.id} backend={backend} />
+          ))}
+        </div>
       )}
       <CloudSessions />
     </PageLayout>
@@ -91,23 +106,11 @@ export function Backends() {
 }
 
 function BackendCard({ backend }: { backend: Backend }) {
-  const [token, setToken] = useState("");
   const [joinCode, setJoinCode] = useState<string | null>(null);
-  const [slots, setSlots] = useState(String(backend.slots));
-  const slotsValue = Number(slots);
-  const slotsValid = Number.isInteger(slotsValue) && slotsValue >= 1 && slotsValue <= 64;
-  // An online agent reports its own limit (agent.json); the lower one wins.
-  const agentLimit = Math.max(0, ...backend.agents.filter((a) => a.online).map((a) => a.slots));
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const patch = useAction((v: { enabled?: boolean; token?: string; slots?: number }) => tinyCi.updateBackend(backend.id, v), {
-    success: (_, v) =>
-      v.token
-        ? "Token saved"
-        : v.slots !== undefined
-          ? `Slots set to ${v.slots}`
-          : v.enabled
-            ? "Host enabled"
-            : "Host disabled",
+  const toggle = useAction((enabled: boolean) => tinyCi.updateBackend(backend.id, { enabled }), {
+    success: (_, enabled) => (enabled ? "Host enabled" : "Host disabled"),
     errorTitle: "Could not update the host",
     fallback: "Unable to update the host",
     invalidate: [keys.backends, keys.router],
@@ -133,176 +136,205 @@ function BackendCard({ backend }: { backend: Backend }) {
   });
 
   const health = HEALTH_BADGE[backend.health.state] ?? HEALTH_BADGE.offline;
-  const spendPct = backend.spendCapCents
-    ? (backend.spendCents / backend.spendCapCents) * 100
-    : null;
+  const isMac = backend.kind === "agent";
 
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex flex-wrap items-center gap-2">
           {backend.name}
-          <BackendKindBadge kind={backend.kind} />
-          <ArchBadge arch={backend.arch} />
-          {!backend.enabled ? (
-            <StatusBadge status="pending" label="disabled" />
-          ) : (
+          {backend.enabled ? (
             <StatusBadge status={health.status} label={health.label} />
+          ) : (
+            <StatusBadge status="pending" label="disabled" />
           )}
         </CardTitle>
         <CardDescription>
-          {backend.health.note || (backend.kind === "exedev" ? "exe.dev connection" : "Mac mini agent")}
-          {" · "}
-          {backend.inUse}/{backend.slots} VMs
+          {isMac ? "Mac" : "exe.dev"}
+          {backend.arch !== "either" ? ` · ${backend.arch}` : ""}
+          {backend.health.note ? ` · ${backend.health.note}` : ""}
         </CardDescription>
         <CardAction>
-          <div className="flex items-center gap-2">
-            <Label
-              htmlFor={`backend-enabled-${backend.id}`}
-              className="text-xs text-muted-foreground"
-            >
-              Enabled
-            </Label>
+          <div className="flex items-center gap-1.5">
             <Switch
-              id={`backend-enabled-${backend.id}`}
               checked={backend.enabled}
-              disabled={patch.isPending}
-              onCheckedChange={(enabled) => void patch.run({ enabled })}
+              disabled={toggle.isPending}
+              onCheckedChange={(enabled) => void toggle.run(enabled)}
+              aria-label={`${backend.name} takes jobs`}
+              title={backend.enabled ? "Takes jobs" : "Takes no jobs"}
             />
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={<Button variant="ghost" size="icon-sm" aria-label={`More for ${backend.name}`} />}
+              >
+                <MoreHorizontal />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-48">
+                <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
+                  <Settings2 />
+                  Settings
+                </DropdownMenuItem>
+                {isMac ? (
+                  <DropdownMenuItem disabled={newCode.isPending} onSelect={() => void newCode.run()}>
+                    <Link2 />
+                    New join code
+                  </DropdownMenuItem>
+                ) : null}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" disabled={del.isPending} onSelect={() => void del.run()}>
+                  <Trash2 />
+                  Delete host
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </CardAction>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="space-y-5">
+        <div className="space-y-2">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-sm">
+              <span className="font-semibold tabular-nums">{backend.inUse}</span>
+              <span className="text-muted-foreground"> of {backend.slots} slots in use</span>
+            </span>
+          </div>
+          <SlotMeter used={backend.inUse} total={backend.slots} muted={!backend.enabled} />
+        </div>
+        {isMac ? <Agents agents={backend.agents} /> : <Spend backend={backend} />}
+        {joinCode ? <JoinCommand code={joinCode} /> : null}
+      </CardContent>
+      <HostSettings backend={backend} open={settingsOpen} onOpenChange={setSettingsOpen} />
+    </Card>
+  );
+}
+
+function Spend({ backend }: { backend: Backend }) {
+  const pct = backend.spendCapCents ? (backend.spendCents / backend.spendCapCents) * 100 : null;
+  return (
+    <div className="space-y-2">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-sm">
+          <span className="font-semibold tabular-nums">{formatCents(backend.spendCents)}</span>
+          <span className="text-muted-foreground">
+            {backend.spendCapCents ? ` of ${formatCents(backend.spendCapCents)} this month` : " this month, no cap"}
+          </span>
+        </span>
+        {pct !== null ? (
+          <Text variant="meta" className="tabular-nums">
+            {Math.floor(pct)}%
+          </Text>
+        ) : null}
+      </div>
+      {pct !== null ? (
+        <ProgressBar value={pct} tone={pct >= 100 ? "destructive" : pct >= 80 ? "warning" : "primary"} />
+      ) : null}
+      {pct !== null && pct >= 100 ? (
+        <Text variant="meta" tone="destructive" className="block">
+          The cap is reached: this host is skipped until next month.
+        </Text>
+      ) : null}
+    </div>
+  );
+}
+
+/** What rarely changes: the slot count and, for exe.dev, the token. */
+function HostSettings({
+  backend,
+  open,
+  onOpenChange,
+}: {
+  backend: Backend;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [slots, setSlots] = useState(String(backend.slots));
+  const [token, setToken] = useState("");
+  // Start from what is saved each time it opens, not from an abandoned edit.
+  useEffect(() => {
+    if (!open) return;
+    setSlots(String(backend.slots));
+    setToken("");
+  }, [open]);
+  const slotsValue = Number(slots);
+  const slotsValid = Number.isInteger(slotsValue) && slotsValue >= 1 && slotsValue <= 64;
+  // An online agent reports its own limit (agent.json); the lower one wins.
+  const agentLimit = Math.max(0, ...backend.agents.filter((a) => a.online).map((a) => a.slots));
+  const patch: { slots?: number; token?: string } = {
+    ...(slotsValue !== backend.slots ? { slots: slotsValue } : {}),
+    ...(token.trim() ? { token: token.trim() } : {}),
+  };
+  const save = useAction((v: { slots?: number; token?: string }) => tinyCi.updateBackend(backend.id, v), {
+    success: `Saved ${backend.name}`,
+    errorTitle: "Could not update the host",
+    fallback: "Unable to update the host",
+    invalidate: [keys.backends, keys.router],
+    onSuccess: () => onOpenChange(false),
+  });
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{backend.name}</DialogTitle>
+          <DialogDescription>{backend.kind === "exedev" ? "exe.dev" : "Mac"} host settings</DialogDescription>
+        </DialogHeader>
         <form
-          className="space-y-2"
+          className="space-y-5"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!slotsValid || slotsValue === backend.slots) return;
-            void patch.run({ slots: slotsValue });
+            if (slotsValid && Object.keys(patch).length) void save.run(patch);
           }}
         >
-          <Label htmlFor={`backend-slots-${backend.id}`}>Slots</Label>
-          <div className="flex gap-2">
+          <div className="space-y-2">
+            <Label htmlFor={`backend-slots-${backend.id}`}>Slots</Label>
             <Input
               id={`backend-slots-${backend.id}`}
               type="number"
               inputMode="numeric"
               min={1}
               max={64}
-              className="w-24 tabular-nums"
+              className="w-28 tabular-nums"
               value={slots}
               onChange={(e) => setSlots(e.target.value)}
             />
-            <Button
-              type="submit"
-              variant="outline"
-              disabled={!slotsValid || slotsValue === backend.slots || patch.isPending}
-            >
-              {patch.isPending ? <Loader2 className="animate-spin" /> : null}
-              Save
-            </Button>
+            <Text variant="meta" className="block">
+              {backend.kind === "exedev"
+                ? "How many exe.dev VMs may run at once."
+                : agentLimit > 0 && agentLimit < backend.slots
+                  ? `The Mac's agent allows only ${agentLimit}, so ${agentLimit} are used. Raise "slots" in ~/.config/tiny-ci/agent.json on the Mac and restart the agent.`
+                  : "How many job VMs may run at once on this Mac. The agent's own limit (slots in ~/.config/tiny-ci/agent.json) can lower it."}
+            </Text>
           </div>
-          <Text variant="meta" className="block">
-            {backend.kind === "exedev"
-              ? "How many exe.dev VMs may run at once."
-              : agentLimit > 0 && agentLimit < backend.slots
-                ? `The Mac's agent allows only ${agentLimit}, so ${agentLimit} are used. Raise "slots" in ~/.config/tiny-ci/agent.json on the Mac and restart the agent.`
-                : "How many job VMs may run at once on this Mac. The agent's own limit (slots in ~/.config/tiny-ci/agent.json) can lower it."}
-          </Text>
-        </form>
-        {backend.kind === "exedev" ? (
-          <>
-            <DataFields>
-              <DataField label="Running VMs">
-                {backend.inUse} / {backend.slots}
-              </DataField>
-              <DataField label="Month-to-date spend">{formatCents(backend.spendCents)}</DataField>
-              <DataField label="Spend cap">
-                {backend.spendCapCents ? formatCents(backend.spendCapCents) : "None"}
-              </DataField>
-              <DataField label="Architecture">{backend.arch}</DataField>
-            </DataFields>
-            {spendPct !== null ? (
-              <div className="space-y-1.5">
-                <ProgressBar
-                  value={spendPct}
-                  tone={spendPct >= 100 ? "destructive" : spendPct >= 80 ? "warning" : "primary"}
-                />
-                <Text variant="meta" className="block">
-                  {Math.floor(spendPct)}% of the monthly cap used
-                  {spendPct >= 100 ? " — the host is skipped until next month" : ""}
-                </Text>
-              </div>
-            ) : null}
-            <form
-              className="space-y-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!token.trim()) return;
-                void patch.run({ token: token.trim() }).then(() => setToken(""));
-              }}
-            >
+          {backend.kind === "exedev" ? (
+            <div className="space-y-2">
               <Label htmlFor={`backend-token-${backend.id}`}>exe.dev API token</Label>
-              <div className="flex gap-2">
-                <Input
-                  id={`backend-token-${backend.id}`}
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="Reconnect with a new token…"
-                  className="font-mono"
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                />
-                <Button type="submit" variant="outline" disabled={!token.trim() || patch.isPending}>
-                  {patch.isPending ? <Loader2 className="animate-spin" /> : <KeyRound />}
-                  Reconnect
-                </Button>
-              </div>
+              <Input
+                id={`backend-token-${backend.id}`}
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={backend.hasToken ? "Saved. Paste a new one to replace it" : "Paste a scoped token"}
+                className="font-mono"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+              />
               <Text variant="meta" className="block">
                 Paste a fresh scoped token if the connection breaks or the old one was revoked.
               </Text>
-            </form>
-          </>
-        ) : (
-          <>
-            <Agents agents={backend.agents} />
-            <div className="space-y-2">
-              {joinCode ? (
-                <JoinCommand code={joinCode} />
-              ) : (
-                <div className="flex items-center justify-between gap-2">
-                  <Text variant="meta" className="block">
-                    Onboard another Mac, or re-onboard this one after a reinstall.
-                  </Text>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={newCode.isPending}
-                    onClick={() => void newCode.run()}
-                  >
-                    {newCode.isPending ? <Loader2 className="animate-spin" /> : undefined}
-                    New join code
-                  </Button>
-                </div>
-              )}
             </div>
-          </>
-        )}
-      </CardContent>
-      <CardFooter className="justify-end py-3">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="text-muted-foreground hover:text-destructive"
-          disabled={del.isPending}
-          onClick={() => void del.run()}
-        >
-          {del.isPending ? <Loader2 className="animate-spin" /> : <Trash2 />}
-          Delete host
-        </Button>
-      </CardFooter>
-    </Card>
+          ) : null}
+          <Button
+            type="submit"
+            size="lg"
+            className="w-full"
+            disabled={!slotsValid || !Object.keys(patch).length || save.isPending}
+          >
+            {save.isPending ? <Loader2 className="animate-spin" /> : null}
+            Save
+          </Button>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -313,18 +345,16 @@ function Agents({ agents }: { agents: AgentInfo[] }) {
       <Alert>
         <Unplug className="text-warning" />
         <AlertDescription>
-          No Mac has joined yet. Generate a join code and run it on the machine.
+          No Mac has joined yet. Pick “New join code” in this card's menu and run it on the machine.
         </AlertDescription>
       </Alert>
     );
   return (
-    <Section title="Agents" meta={`${agents.length}`}>
-      <ul className="divide-y rounded-xl border">
+    <ul className="divide-y rounded-xl border">
         {agents.map((agent) => (
           <AgentRow key={agent.id} agent={agent} />
         ))}
       </ul>
-    </Section>
   );
 }
 
@@ -335,16 +365,13 @@ function AgentRow({ agent }: { agent: AgentInfo }) {
       <span
         className={cn(
           "size-2 shrink-0 rounded-full",
-          agent.online ? "bg-success animate-pulse" : "bg-muted-foreground",
+          agent.online ? "bg-success" : "bg-muted-foreground",
         )}
         title={agent.online ? "Online" : "Offline"}
       />
-      <span className="min-w-32 text-sm font-medium">{agent.name}</span>
+      <span className="text-sm font-medium">{agent.name}</span>
       <Text variant="meta" title={agent.lastSeenAt ?? undefined}>
-        {agent.online ? "online" : `last seen ${fromNow(agent.lastSeenAt)}`}
-      </Text>
-      <Text variant="meta" className="tabular-nums">
-        {agent.inUse}/{agent.slots} slots
+        {agent.online ? `${agent.inUse} of ${agent.slots} slots` : `last seen ${fromNow(agent.lastSeenAt)}`}
       </Text>
       <Text variant="code" tone="muted">
         {agent.version}

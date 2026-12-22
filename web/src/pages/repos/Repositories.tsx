@@ -1,27 +1,25 @@
-import { useEffect, useState } from "react";
-import { BookMarked, Loader2, RotateCcw, Save } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { BookMarked, Loader2, TriangleAlert } from "lucide-react";
 import { Button } from "@groot/ui/button";
-import { Card } from "@groot/ui/card";
-import { EmptyState, ErrorState } from "@groot/ui/empty-state";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@groot/ui/dialog";
 import { Input } from "@groot/ui/input";
 import { Label } from "@groot/ui/label";
-import { SkeletonTable } from "@groot/ui/loading-skeleton";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@groot/ui/select";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@groot/ui/table";
 import { Text } from "@groot/ui/typography";
 import { PageLayout } from "@groot/shell/components/layout/PageLayout";
 import { useAction } from "@groot/shell/lib/feedback";
-import { keys, tinyCi, useRepos } from "@/lib/tinyCi";
-import { Switch } from "@/components/switch";
 import { VisibilityBadge } from "@/components/badges";
+import { Switch } from "@/components/switch";
+import { TableCard } from "@/components/TableCard";
 import { parseList } from "@/lib/format";
+import { keys, tinyCi, useRepos } from "@/lib/tinyCi";
 import type { ForkPolicy, RepoInput, RepoRow } from "@/lib/types";
 
 const FORK_POLICIES: Record<ForkPolicy, { label: string; short: string; desc: string }> = {
@@ -75,231 +73,326 @@ function diff(repo: RepoRow, draft: Draft): RepoInput {
   return patch;
 }
 
+/**
+ * The server's rule (hostAllowed in srv/router.go): private repositories may
+ * use the Mac, public ones only with their switch on.
+ */
+const mayUseMac = (repo: Pick<RepoRow, "visibility" | "allowHost">): boolean =>
+  repo.visibility !== "public" || repo.allowHost;
+
+/** What keeps a repository off the Mac although it may use it; '' when nothing does. */
+const macWarning = (repo: RepoRow): string =>
+  repo.forkSeenAt && repo.forkPolicy !== "allow"
+    ? "It runs fork pull requests, so its jobs are kept off the Mac. Set the fork policy to Allow to use the Mac again."
+    : repo.allowHost
+      ? repo.hostRouteWarning
+      : "";
+
 export function Repositories() {
-  const { data, isLoading, isError, refetch } = useRepos();
-  const repos = data?.repos ?? [];
+  const list = useRepos();
+  const [editing, setEditing] = useState<number | null>(null);
+  const repos = list.data?.repos;
+  const repo = repos?.find((r) => r.id === editing);
 
   return (
     <PageLayout
       title="Repositories"
-      description="Installed repositories and how much tiny-ci trusts them: fork policy, host access, cache writes, limits."
-      maxWidth="7xl"
+      description="What each repository may do: where it runs, how forks are treated, and its limits. Click one to change it."
+      maxWidth="6xl"
     >
-      <Card className="overflow-hidden p-0">
-        {isLoading ? (
-          <SkeletonTable columns={8} rows={4} />
-        ) : isError ? (
-          <ErrorState
-            title="Failed to load repositories"
-            description="The control plane did not answer. Check it is running, then retry."
-            action={
-              <Button variant="outline" size="sm" onClick={() => void refetch()}>
-                <RotateCcw />
-                Retry
+      <TableCard
+        rows={repos}
+        rowKey={(r) => String(r.id)}
+        isLoading={list.isLoading}
+        error={list.error}
+        onRetry={() => void list.refetch()}
+        onRowClick={(r) => setEditing(r.id)}
+        empty={{
+          icon: BookMarked,
+          title: "No repositories yet",
+          description:
+            "Install the GitHub App from Settings on at least one repository and push a workflow that asks for runs-on: tiny-ci.",
+        }}
+        columns={[
+          {
+            header: "Repository",
+            className: "max-w-80",
+            cell: (r) => (
+              <>
+                <span className="flex items-center gap-2">
+                  <span className="truncate font-medium">{r.fullName}</span>
+                  <VisibilityBadge visibility={r.visibility} />
+                </span>
+                <Text variant="meta" className="block truncate">
+                  default branch {r.defaultBranch || "—"}
+                </Text>
+              </>
+            ),
+          },
+          {
+            header: "May run on",
+            cell: (r) => {
+              const warning = macWarning(r);
+              return (
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <Place>exe.dev</Place>
+                  {mayUseMac(r) ? (
+                    <Place title={warning || undefined}>
+                      {warning ? <TriangleAlert className="size-3 text-warning" aria-label="Warning" /> : null}
+                      Mac
+                    </Place>
+                  ) : null}
+                  {r.allowSessions ? <Place>Cloud sessions</Place> : null}
+                </span>
+              );
+            },
+          },
+          {
+            header: "Fork pull requests",
+            cell: (r) => (
+              <>
+                <span className="block">{FORK_POLICIES[r.forkPolicy].label}</span>
+                <Text variant="meta" className="block whitespace-nowrap">
+                  {FORK_POLICIES[r.forkPolicy].short}
+                </Text>
+              </>
+            ),
+          },
+          {
+            header: "Limits",
+            cell: (r) => (
+              <Text tone="muted" className="whitespace-nowrap">
+                {[
+                  r.concurrencyLimit ? `${r.concurrencyLimit} at once` : "",
+                  r.allowedProfiles?.length ? r.allowedProfiles.join(", ") : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "None"}
+              </Text>
+            ),
+          },
+          {
+            header: "",
+            className: "w-16 text-right",
+            cell: (r) => (
+              <Button variant="ghost" size="sm" aria-label={`Edit ${r.fullName}`} onClick={() => setEditing(r.id)}>
+                Edit
               </Button>
-            }
-          />
-        ) : !repos.length ? (
-          <EmptyState
-            icon={BookMarked}
-            title="No repositories yet"
-            description="Install the GitHub App from Settings on at least one repository and push a workflow that asks for runs-on: tiny-ci."
-          />
-        ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Repository</TableHead>
-                <TableHead>Fork policy</TableHead>
-                <TableHead>On Mac</TableHead>
-                <TableHead>Cloud sessions</TableHead>
-                <TableHead>Cache write branches</TableHead>
-                <TableHead>Allowed profiles</TableHead>
-                <TableHead>Concurrency</TableHead>
-                <TableHead className="w-20" aria-label="Actions" />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {repos.map((repo) => (
-                <RepoRow key={repo.id} repo={repo} />
-              ))}
-            </TableBody>
-          </Table>
-        )}
-      </Card>
-
-      <Text variant="meta" className="block">
-        {repos.length} installed. Fork policy defaults to sandbox for public repositories and
-        refuse for private ones.
-      </Text>
+            ),
+          },
+        ]}
+      />
+      {repo ? <RepoDialog key={repo.id} repo={repo} onClose={() => setEditing(null)} /> : null}
     </PageLayout>
   );
 }
 
-function RepoRow({ repo }: { repo: RepoRow }) {
-  const [draft, setDraft] = useState<Draft>(() => toDraft(repo));
-  // The server row is the source of truth: a refetch resets the draft, and
-  // structural sharing keeps the object identity stable between no-op polls.
-  useEffect(() => setDraft(toDraft(repo)), [repo]);
-
-  const save = useAction(
-    (v: { patch: RepoInput }) => tinyCi.updateRepo(repo.id, v.patch),
-    {
-      confirm: (v) =>
-        // SEC-1: an explicit warning before a public repo may run on the Mac.
-        v.patch.allowHost === true && repo.visibility === "public"
-          ? {
-              title: "Allow this public repo on your Mac?",
-              description:
-                "Public repositories default to exe.dev only. Turning this on means code from anyone who opens a pull request runs in a VM on your home network — VM-isolated and LAN-blocked, but on your hardware. GitHub’s “require approval for outside collaborators” stays your first line of defence.",
-              confirmLabel: "Allow on Mac",
-              destructive: true,
-            }
-          : null,
-      success: `Saved ${repo.fullName}`,
-      errorTitle: "Could not save the repository",
-      fallback: "Unable to save the repository settings",
-      invalidate: [keys.repos],
-    },
+function Place({ children, title }: { children: ReactNode; title?: string }) {
+  return (
+    <span
+      title={title}
+      className="inline-flex h-6 items-center gap-1 rounded-md border bg-background px-2 text-xs whitespace-nowrap"
+    >
+      {children}
+    </span>
   );
+}
 
+/** A switch with its name and what turning it on means. */
+function Toggle({
+  id,
+  label,
+  help,
+  warning,
+  checked,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  help: string;
+  warning?: string;
+  checked: boolean;
+  onChange: (on: boolean) => void;
+}) {
+  return (
+    <div className="flex items-start gap-4 px-3.5 py-3">
+      <div className="min-w-0 flex-1 space-y-1">
+        <Label htmlFor={id}>{label}</Label>
+        <Text variant="meta" className="block">
+          {help}
+        </Text>
+        {warning ? (
+          <Text variant="meta" tone="warning" className="block">
+            {warning}
+          </Text>
+        ) : null}
+      </div>
+      <Switch id={id} checked={checked} onCheckedChange={onChange} />
+    </div>
+  );
+}
+
+function RepoDialog({ repo, onClose }: { repo: RepoRow; onClose: () => void }) {
+  // The draft starts from the saved row and is not reset by a background refresh.
+  const [draft, setDraft] = useState<Draft>(() => toDraft(repo));
+  const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
+
+  const save = useAction((v: { patch: RepoInput }) => tinyCi.updateRepo(repo.id, v.patch), {
+    confirm: (v) =>
+      // SEC-1: an explicit warning before a public repo may run on the Mac.
+      v.patch.allowHost === true && repo.visibility === "public"
+        ? {
+            title: "Allow this public repo on your Mac?",
+            description:
+              "Public repositories default to exe.dev only. Turning this on means code from anyone who opens a pull request runs in a VM on your home network — VM-isolated and LAN-blocked, but on your hardware. GitHub’s “require approval for outside collaborators” stays your first line of defence.",
+            confirmLabel: "Allow on Mac",
+            destructive: true,
+          }
+        : null,
+    success: `Saved ${repo.fullName}`,
+    errorTitle: "Could not save the repository",
+    fallback: "Unable to save the repository settings",
+    invalidate: [keys.repos],
+    onSuccess: onClose,
+  });
   const patch = diff(repo, draft);
   const dirty = Object.keys(patch).length > 0;
 
   return (
-    <TableRow>
-      <TableCell>
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-sm">{repo.fullName}</span>
-            <VisibilityBadge visibility={repo.visibility} />
-          </div>
-          <Text variant="meta">default branch {repo.defaultBranch || "—"}</Text>
-        </div>
-      </TableCell>
-      <TableCell>
-        <Select
-          value={draft.forkPolicy}
-          onValueChange={(value) => setDraft((d) => ({ ...d, forkPolicy: value as ForkPolicy }))}
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle className="truncate pr-8 leading-normal">{repo.fullName}</DialogTitle>
+          <DialogDescription>
+            {repo.visibility === "public" ? "Public" : "Private"} repository, default branch {repo.defaultBranch || "—"}
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          className="contents"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (dirty) void save.run({ patch });
+          }}
         >
-          <SelectTrigger
-            className="w-32"
-            aria-label={`Fork policy for ${repo.fullName}`}
-            title={FORK_POLICIES[draft.forkPolicy].desc}
-          >
-            {/* The trigger shows the short label; the list explains each. */}
-            <SelectValue>{FORK_POLICIES[draft.forkPolicy].label}</SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            {(Object.keys(FORK_POLICIES) as ForkPolicy[]).map((policy) => (
-              <SelectItem key={policy} value={policy}>
-                {FORK_POLICIES[policy].label} — {FORK_POLICIES[policy].short}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </TableCell>
-      <TableCell>
-        <div className="flex items-center gap-2">
-          <Switch
-            id={`allow-host-${repo.id}`}
-            checked={draft.allowHost}
-            onCheckedChange={(allowHost) => setDraft((d) => ({ ...d, allowHost }))}
-            aria-label={`Allow ${repo.fullName} on the Mac mini`}
-          />
-          <Label htmlFor={`allow-host-${repo.id}`} className="text-xs text-muted-foreground">
-            {draft.allowHost ? "allowed" : "not on Mac"}
-          </Label>
-        </div>
-        {repo.forkSeenAt && draft.forkPolicy !== "allow" ? (
-          <Text
-            variant="meta"
-            tone="warning"
-            className="mt-1 block"
-            title="A fork PR's author chooses its runs-on labels, so any Mac runner started for this repo could pick up a fork PR job. Its jobs run on exe.dev; set the fork policy to Allow to use the Mac again."
-          >
-            runs fork PRs: kept off the Mac
-          </Text>
-        ) : repo.hostRouteWarning && draft.allowHost ? (
-          <Text
-            variant="meta"
-            tone="warning"
-            className="mt-1 block max-w-64 whitespace-normal"
-            title={`The first routing rule that matches a job decides where it runs; this switch only makes the Mac eligible.`}
-          >
-            {repo.hostRouteWarning}
-          </Text>
-        ) : null}
-      </TableCell>
-      <TableCell>
-        <div
-          className="flex items-center gap-2"
-          title="Lets a coding agent's cloud session run its own pull request's jobs. A pass there comes from a machine the agent controls, so keep a merge queue (or another required check on your own hosts) as the gate."
-        >
-          <Switch
-            id={`allow-sessions-${repo.id}`}
-            checked={draft.allowSessions}
-            onCheckedChange={(allowSessions) => setDraft((d) => ({ ...d, allowSessions }))}
-            aria-label={`Allow cloud sessions for ${repo.fullName}`}
-          />
-          <Label htmlFor={`allow-sessions-${repo.id}`} className="text-xs text-muted-foreground">
-            {draft.allowSessions ? "allowed" : "off"}
-          </Label>
-        </div>
-      </TableCell>
-      <TableCell>
-        <Input
-          aria-label={`Cache write branches for ${repo.fullName}`}
-          placeholder={repo.defaultBranch || "default branch"}
-          value={draft.cacheWriteBranches}
-          onChange={(e) => setDraft((d) => ({ ...d, cacheWriteBranches: e.target.value }))}
-          className="w-36 font-mono"
-          autoComplete="off"
-          spellCheck={false}
-          title="Only jobs on these branches (and not from forks) may write the repo cache. Comma-separated names or globs such as release/*. Empty = the default branch only."
-        />
-      </TableCell>
-      <TableCell>
-        <Input
-          aria-label={`Allowed profiles for ${repo.fullName}`}
-          placeholder="any"
-          value={draft.allowedProfiles}
-          onChange={(e) => setDraft((d) => ({ ...d, allowedProfiles: e.target.value }))}
-          className="w-28 font-mono"
-          autoComplete="off"
-          spellCheck={false}
-          title="Restrict which tiny-ci-<profile> labels this repo may use. Empty = any."
-        />
-      </TableCell>
-      <TableCell>
-        <Input
-          type="number"
-          min={0}
-          aria-label={`Concurrency limit for ${repo.fullName}`}
-          placeholder="unlimited"
-          value={draft.concurrencyLimit}
-          onChange={(e) => setDraft((d) => ({ ...d, concurrencyLimit: e.target.value }))}
-          className="w-28 tabular-nums"
-          title="At most this many VMs for this repository at once. 0 = unlimited."
-        />
-      </TableCell>
-      <TableCell>
-        <div className="flex justify-end">
-          {dirty ? (
-            <Button
-              size="sm"
-              disabled={save.isPending}
-              onClick={() => void save.run({ patch })}
-              aria-label={`Save ${repo.fullName}`}
-            >
-              {save.isPending ? <Loader2 className="animate-spin" /> : <Save />}
-              Save
-            </Button>
-          ) : (
-            <Text variant="meta">saved</Text>
-          )}
-        </div>
-      </TableCell>
-    </TableRow>
+          <DialogBody className="space-y-5">
+            <div className="divide-y rounded-xl border">
+              <Toggle
+                id="repo-allow-host"
+                label={repo.visibility === "public" ? "Run on the Mac" : "Stay on the Mac if made public"}
+                help={
+                  repo.visibility === "public"
+                    ? "Lets a routing rule send its jobs to your Mac. The rules still decide."
+                    : "Private repositories may already use your Mac when a routing rule says so. A public one may not, unless this is on."
+                }
+                warning={mayUseMac({ ...repo, allowHost: draft.allowHost }) ? macWarning({ ...repo, forkPolicy: draft.forkPolicy, allowHost: draft.allowHost }) : ""}
+                checked={draft.allowHost}
+                onChange={(allowHost) => set({ allowHost })}
+              />
+              <Toggle
+                id="repo-allow-sessions"
+                label="Run in cloud sessions"
+                help="A coding agent's cloud session may run its own pull request's jobs. The agent controls that machine, so keep a merge queue or another required check on your own hosts."
+                warning={
+                  draft.allowSessions && repo.visibility === "public"
+                    ? "Public repository: leave this off until the checklist in docs/cloud-sessions.md is done."
+                    : ""
+                }
+                checked={draft.allowSessions}
+                onChange={(allowSessions) => set({ allowSessions })}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="repo-fork-policy">Fork pull requests</Label>
+              <Select value={draft.forkPolicy} onValueChange={(v) => set({ forkPolicy: v as ForkPolicy })}>
+                <SelectTrigger id="repo-fork-policy" className="w-full">
+                  <SelectValue>{FORK_POLICIES[draft.forkPolicy].label}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {(Object.keys(FORK_POLICIES) as ForkPolicy[]).map((policy) => (
+                    <SelectItem key={policy} value={policy}>
+                      {FORK_POLICIES[policy].label} — {FORK_POLICIES[policy].short}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Text variant="meta" className="block">
+                {FORK_POLICIES[draft.forkPolicy].desc}
+              </Text>
+            </div>
+
+            <div className="grid gap-5 sm:grid-cols-2">
+              <TextField
+                id="repo-concurrency"
+                label="Jobs at once"
+                help="Empty means no limit."
+                type="number"
+                placeholder="No limit"
+                value={draft.concurrencyLimit}
+                onChange={(concurrencyLimit) => set({ concurrencyLimit })}
+              />
+              <TextField
+                id="repo-profiles"
+                label="Allowed profiles"
+                help="Comma-separated. Empty means any."
+                placeholder="Any"
+                value={draft.allowedProfiles}
+                onChange={(allowedProfiles) => set({ allowedProfiles })}
+              />
+            </div>
+            <TextField
+              id="repo-cache-branches"
+              label="Branches that may write the cache"
+              help="Comma-separated names or patterns such as release/*. Empty means the default branch only. Forks never write."
+              placeholder={repo.defaultBranch || "default branch"}
+              value={draft.cacheWriteBranches}
+              onChange={(cacheWriteBranches) => set({ cacheWriteBranches })}
+            />
+          </DialogBody>
+          <Button type="submit" size="lg" className="w-full shrink-0" disabled={!dirty || save.isPending}>
+            {save.isPending ? <Loader2 className="animate-spin" /> : null}
+            {dirty ? "Save changes" : "No changes"}
+          </Button>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function TextField({
+  id,
+  label,
+  help,
+  type = "text",
+  placeholder,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  help: string;
+  type?: "text" | "number";
+  placeholder: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <Label htmlFor={id}>{label}</Label>
+      <Input
+        id={id}
+        type={type}
+        min={type === "number" ? 0 : undefined}
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className={type === "number" ? "tabular-nums" : "font-mono"}
+        autoComplete="off"
+        spellCheck={false}
+      />
+      <Text variant="meta" className="block">
+        {help}
+      </Text>
+    </div>
   );
 }

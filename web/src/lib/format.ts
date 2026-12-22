@@ -54,6 +54,8 @@ export const fromNow = (iso: string | null) => (iso ? dayjs(iso).fromNow() : "�
 export const formatDateTime = (iso: string | null) =>
   iso ? dayjs(iso).format("MMM D, YYYY HH:mm") : "—";
 
+export const formatTime = (iso: string) => dayjs(iso).format("HH:mm:ss");
+
 /** "owner/name, other/*" → ["owner/name", "other/*"]: a comma-separated list field. */
 export function parseList(input: string): string[] {
   return input

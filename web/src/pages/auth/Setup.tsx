@@ -43,7 +43,7 @@ export function Setup() {
       toast.success("tiny-ci ready", {
         description: "Connect GitHub and add a host to run your first job.",
       });
-      navigate("/jobs", { replace: true });
+      navigate("/overview", { replace: true });
     } catch (error) {
       if (error instanceof ApiError && error.status === 403) {
         toast.error("Setup already complete", { description: "Sign in with the admin password." });

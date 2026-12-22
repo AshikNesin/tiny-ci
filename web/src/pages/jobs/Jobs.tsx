@@ -1,252 +1,262 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Activity, CheckCircle, Clock, ExternalLink, ListChecks, RotateCcw, XCircle } from "lucide-react";
+import { ListChecks, Search, SearchX, X } from "lucide-react";
 import { Button } from "@groot/ui/button";
-import { Card } from "@groot/ui/card";
-import { EmptyState, ErrorState } from "@groot/ui/empty-state";
-import { Skeleton, SkeletonTable } from "@groot/ui/loading-skeleton";
-import { StatTile } from "@groot/ui/stat-tile";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@groot/ui/table";
+import { Kbd } from "@/components/Kbd";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@groot/ui/input-group";
 import { Text } from "@groot/ui/typography";
-import { cn } from "@groot/ui/lib/utils";
 import { PageLayout } from "@groot/shell/components/layout/PageLayout";
-import { JobStateBadge, ProfileBadge } from "@/components/badges";
-import { useJobs } from "@/lib/tinyCi";
-import { formatElapsed } from "@/lib/format";
-import type { Job, JobState } from "@/lib/types";
-import { cacheCell, JobDetailDialog } from "./JobDetailDialog";
+import { Choice } from "@/components/Choice";
+import { Elapsed, StatusLabel } from "@/components/job-status";
+import { Segmented } from "@/components/Segmented";
+import { Summary } from "@/components/Summary";
+import { TableCard } from "@/components/TableCard";
+import { formatDateTime, formatDuration, fromNow } from "@/lib/format";
+import { inTab, isLive, matchesQuery, summarize, type Tab } from "@/lib/jobs";
+import { JOBS_LIMIT, useJobs } from "@/lib/tinyCi";
+import type { Job } from "@/lib/types";
+import { JobSheet } from "./JobSheet";
 
-/** Filter buckets over the live list. */
-const BUCKETS = [
-  { id: "all", label: "All", states: null },
-  { id: "queued", label: "Queued", states: ["queued", "waiting"] },
-  { id: "running", label: "Running", states: ["routed", "provisioning", "runner_online", "running"] },
-  { id: "done", label: "Done", states: ["completed", "cleaned", "refused"] },
-  { id: "failed", label: "Failed", states: ["failed"] },
-] as const;
-type BucketId = (typeof BUCKETS)[number]["id"];
-
-const inBucket = (job: Job, states: readonly JobState[] | null): boolean => {
-  if (states === null) return true;
-  if (states.includes(job.state)) return true;
-  // A completed job with a bad conclusion counts as failed, not just done.
-  if (states.includes("failed" as JobState))
-    return ["failure", "timed_out", "startup_failure"].includes(job.conclusion);
-  return false;
-};
+const TABS: { value: Tab; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "live", label: "Live" },
+  { value: "failed", label: "Failed" },
+  { value: "passed", label: "Passed" },
+];
+const time = (ms: number | null) => (ms === null ? "—" : formatDuration(ms));
 
 export function Jobs() {
-  const { data, isLoading, isError, refetch } = useJobs();
-  const [bucket, setBucket] = useState<BucketId>("all");
-  const [params] = useSearchParams();
+  const list = useJobs();
+  // The search, the tab and the open job live in the address: links share them.
+  const [params, setParams] = useSearchParams();
+  const setParam = useCallback(
+    (name: string, value: string) =>
+      setParams(
+        (p) => {
+          if (value) p.set(name, value);
+          else p.delete(name);
+          return p;
+        },
+        { replace: true },
+      ),
+    [setParams],
+  );
+  const q = params.get("q") ?? "";
+  const repo = params.get("repo") ?? "";
+  const tab = TABS.find((t) => t.value === params.get("status"))?.value ?? "all";
+  const raw = params.get("job");
+  const openId = raw && /^\d+$/.test(raw) ? Number(raw) : null;
 
-  const jobs = useMemo(() => data?.jobs ?? [], [data]);
-  const visible = useMemo(() => {
-    const states = BUCKETS.find((b) => b.id === bucket)?.states ?? null;
-    return jobs.filter((job) => inBucket(job, states));
-  }, [jobs, bucket]);
+  const jobs = useMemo(() => list.data?.jobs ?? [], [list.data]);
+  const repos = useMemo(() => [...new Set([...jobs.map((j) => j.repo), ...(repo ? [repo] : [])])].sort(), [jobs, repo]);
+  const found = useMemo(() => jobs.filter((j) => (!repo || j.repo === repo) && matchesQuery(j, q)), [jobs, q, repo]);
+  const rows = useMemo(() => found.filter((j) => inTab(j, tab)), [found, tab]);
+  const s = useMemo(() => summarize(rows), [rows]);
 
-  // /jobs?job=<id> opens the detail dialog (⌘K and shared links use it).
-  const openJob = params.get("job");
-  const openJobId = openJob && /^\d+$/.test(openJob) ? Number(openJob) : null;
-
-  const stats = [
-    { label: "Queued", value: data?.stats.queued, icon: <Clock className="size-3.5" /> },
-    { label: "Running", value: data?.stats.active, icon: <Activity className="size-3.5" /> },
-    { label: "Succeeded", value: data?.stats.succeeded, icon: <CheckCircle className="size-3.5" /> },
-    {
-      label: "Failed",
-      value: data?.stats.failed,
-      icon: <XCircle className="size-3.5" />,
-      valueClassName: data?.stats.failed ? "text-destructive" : undefined,
+  const step = useCallback(
+    (delta: -1 | 1) => {
+      const at = rows.findIndex((j) => j.id === openId);
+      // The open job may have left the list (a filter, a new state): start from the top.
+      const next = rows[at < 0 ? 0 : at + delta];
+      if (next) setParam("job", String(next.id));
     },
-  ];
-
-  const counts = useMemo(() => {
-    const by = Object.fromEntries(BUCKETS.map((b) => [b.id, 0])) as Record<BucketId, number>;
-    for (const job of jobs) {
-      for (const b of BUCKETS) if (inBucket(job, b.states)) by[b.id] += 1;
-    }
-    return by;
-  }, [jobs]);
+    [rows, openId, setParam],
+  );
+  const filtered = q !== "" || repo !== "" || tab !== "all";
 
   return (
     <PageLayout
       title="Jobs"
-      description="Live queue: where each runs-on: tiny-ci job went, how long it waited and ran, and what its cache did."
-      maxWidth="6xl"
+      description="Every job GitHub sent, newest first. Click one to see where its time went."
+      maxWidth="full"
     >
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {stats.map((s) =>
-          isLoading ? (
-            <Skeleton key={s.label} className="h-[74px] rounded-2xl" />
-          ) : (
-            <StatTile
-              key={s.label}
-              label={s.label}
-              value={s.value ?? 0}
-              icon={s.icon}
-              valueClassName={s.valueClassName}
-            />
-          ),
-        )}
-      </div>
-
-      <Card className="overflow-hidden p-0">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
-          <div className="flex flex-wrap gap-1">
-            {BUCKETS.map((b) => (
-              <Button
-                key={b.id}
-                variant={bucket === b.id ? "secondary" : "ghost"}
-                size="sm"
-                onClick={() => setBucket(b.id)}
-                aria-pressed={bucket === b.id}
-              >
-                {b.label}
-                <span
-                  className={cn(
-                    "text-xs tabular-nums",
-                    bucket === b.id ? "text-secondary-foreground" : "text-muted-foreground",
-                  )}
-                >
-                  {counts[b.id]}
-                </span>
-              </Button>
-            ))}
-          </div>
-          <Text variant="meta">{jobs.length} recent jobs</Text>
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <SearchBox value={q} onChange={(v) => setParam("q", v)} />
+          <Choice
+            label="Repository"
+            className="w-full sm:w-52"
+            value={repo || "all"}
+            onChange={(v) => setParam("repo", v === "all" ? "" : v)}
+            options={[["all", "All repositories"], ...repos.map((r): [string, string] => [r, r])]}
+          />
+          <Segmented
+            label="Status"
+            value={tab}
+            onChange={(v) => setParam("status", v === "all" ? "" : v)}
+            options={TABS.map((t) => ({ ...t, count: found.filter((j) => inTab(j, t.value)).length }))}
+          />
         </div>
-
-        {isLoading ? (
-          <SkeletonTable columns={8} rows={6} />
-        ) : isError ? (
-          <ErrorState
-            title="Failed to load jobs"
-            description="The control plane did not answer. Check it is running, then retry."
-            action={
-              <Button variant="outline" size="sm" onClick={() => void refetch()}>
-                <RotateCcw />
-                Retry
-              </Button>
-            }
-          />
-        ) : !jobs.length ? (
-          <EmptyState
-            icon={ListChecks}
-            title="No jobs yet"
-            description="Put runs-on: tiny-ci in a workflow of an installed repository, and it will show up here the moment GitHub queues it."
-          />
-        ) : !visible.length ? (
-          <EmptyState
-            icon={ListChecks}
-            title="Nothing in this view"
-            description="No recent job is in this state. Switch back to All to see the full list."
-          />
-        ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Repository</TableHead>
-                <TableHead>Job</TableHead>
-                <TableHead>Profile</TableHead>
-                <TableHead>State</TableHead>
-                <TableHead>Host</TableHead>
-                <TableHead className="text-right">Wait</TableHead>
-                <TableHead className="text-right">Run</TableHead>
-                <TableHead>Cache</TableHead>
-                <TableHead>Conclusion</TableHead>
-                <TableHead className="w-10" aria-label="Open on GitHub" />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {visible.map((job) => (
-                <JobRow key={job.id} job={job} />
-              ))}
-            </TableBody>
-          </Table>
-        )}
-      </Card>
-
-      {openJobId !== null ? <JobDetailDialog jobId={openJobId} /> : null}
+        <Summary
+          loading={list.isLoading}
+          figures={[
+            {
+              label: "Jobs",
+              value: s.total.toLocaleString(),
+              note: filtered ? `of ${jobs.length} loaded` : jobs.length >= JOBS_LIMIT ? `newest ${JOBS_LIMIT}` : `${s.live} in progress`,
+            },
+            {
+              label: "Failed",
+              value: s.failed.toLocaleString(),
+              alert: s.failed > 0,
+              note: s.passRate === null ? "none finished" : `${s.passRate.toFixed(0)}% passed`,
+            },
+            { label: "Wait to start", value: time(s.waitP50), note: `median · p95 ${time(s.waitP95)}` },
+            { label: "Run time", value: time(s.runP50), note: `median · p95 ${time(s.runP95)}` },
+          ]}
+        />
+        <TableCard
+          rows={list.data ? rows : undefined}
+          rowKey={(j) => String(j.id)}
+          isLoading={list.isLoading}
+          error={list.error}
+          onRetry={() => void list.refetch()}
+          onRowClick={(j) => setParam("job", j.id === openId ? "" : String(j.id))}
+          rowClassName={(j) =>
+            j.id === openId ? "bg-muted shadow-[inset_3px_0_0_var(--primary)] hover:bg-muted" : undefined
+          }
+          empty={
+            filtered
+              ? {
+                  icon: SearchX,
+                  title: "No jobs match",
+                  description: "None of the recent jobs fit this search.",
+                  action: (
+                    <Button variant="outline" size="sm" onClick={() => setParams({}, { replace: true })}>
+                      Clear search
+                    </Button>
+                  ),
+                }
+              : {
+                  icon: ListChecks,
+                  title: "No jobs yet",
+                  description:
+                    "Put runs-on: tiny-ci in a workflow of an installed repository, and it will show up here the moment GitHub queues it.",
+                }
+          }
+          columns={COLUMNS}
+        />
+      </div>
+      <JobSheet jobId={openId} onClose={() => setParam("job", "")} onStep={step} />
     </PageLayout>
   );
 }
 
-function JobRow({ job }: { job: Job }) {
-  const [params, setParams] = useSearchParams();
-  const open = () => {
-    params.set("job", String(job.id));
-    setParams(params, { replace: true });
-  };
-
-  return (
-    <TableRow
-      onClick={open}
-      className="cursor-pointer"
-      title="Open job details"
-    >
-      <TableCell className="max-w-64">
-        <div className="flex min-w-0 flex-col">
-          <span className="truncate font-mono text-sm">{job.repo}</span>
-          {/* The PRD's wait/refusal reason: "Mac mini full, overflow in 40s". */}
-          {job.note ? (
-            <Text variant="meta" className="block truncate" title={job.note}>
-              {job.note}
-            </Text>
-          ) : null}
-        </div>
-      </TableCell>
-      <TableCell className="max-w-56">
-        <span className="block truncate">{job.jobName}</span>
-      </TableCell>
-      <TableCell>
-        <ProfileBadge profile={job.profile} />
-      </TableCell>
-      <TableCell>
-        <JobStateBadge state={job.state} conclusion={job.conclusion} />
-      </TableCell>
-      <TableCell>
-        {job.backend ? <span className="text-sm">{job.backend}</span> : <Text variant="meta">—</Text>}
-      </TableCell>
-      <TableCell className="text-right tabular-nums">
-        {formatElapsed(job.queuedAt, job.startedAt ?? job.finishedAt)}
-      </TableCell>
-      <TableCell className="text-right tabular-nums">
-        {formatElapsed(job.startedAt, job.finishedAt)}
-      </TableCell>
-      <TableCell>{cacheCell(job.cacheMode, job.cacheHit)}</TableCell>
-      <TableCell>
-        {job.conclusion ? (
-          <Text variant="code" tone={job.conclusion === "success" ? "success" : "destructive"}>
-            {job.conclusion}
+const COLUMNS: { header: string; className?: string; cell: (j: Job) => React.ReactNode }[] = [
+  { header: "Status", className: "w-32", cell: (j) => <StatusLabel job={j} /> },
+  {
+    header: "Job",
+    className: "max-w-72",
+    cell: (j) => (
+      <>
+        <span className="block truncate font-medium">{j.jobName}</span>
+        <Text variant="meta" className="block truncate">
+          {j.repo}
+        </Text>
+      </>
+    ),
+  },
+  {
+    header: "Branch",
+    className: "max-w-56",
+    cell: (j) =>
+      j.headBranch ? (
+        <>
+          <Text variant="code" className="block truncate" title={j.headBranch}>
+            {j.headBranch}
           </Text>
-        ) : (
-          <Text variant="meta">—</Text>
-        )}
-      </TableCell>
-      <TableCell>
-        {job.htmlUrl ? (
-          <a
-            href={job.htmlUrl}
-            target="_blank"
-            rel="noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-            aria-label={`Open ${job.repo} ${job.jobName} on GitHub`}
-            title="Open on GitHub"
+          <Text variant="meta" className="block truncate">
+            {j.forkFullName ? `fork ${j.forkFullName}` : j.event.replaceAll("_", " ")}
+          </Text>
+        </>
+      ) : (
+        <Text variant="meta">—</Text>
+      ),
+  },
+  {
+    header: "Host",
+    className: "max-w-64",
+    cell: (j) => (
+      <>
+        <span className="block truncate">{j.backend ?? <Text variant="meta">—</Text>}</span>
+        {/* Why it waits: "Mac mini full, overflow in 40s". Finished jobs keep theirs for the side panel. */}
+        <Text variant="meta" className="block truncate" title={isLive(j) ? j.note : undefined}>
+          {(isLive(j) && j.note) || j.profile || "default"}
+        </Text>
+      </>
+    ),
+  },
+  {
+    header: "Wait",
+    className: "w-20 text-right tabular-nums",
+    cell: (j) => <Elapsed from={j.queuedAt} to={j.startedAt ?? j.finishedAt} live={isLive(j)} />,
+  },
+  {
+    header: "Run",
+    className: "w-24 text-right tabular-nums",
+    cell: (j) => (j.startedAt ? <Elapsed from={j.startedAt} to={j.finishedAt} live={isLive(j)} /> : "—"),
+  },
+  {
+    header: "Queued",
+    className: "w-36 text-right",
+    cell: (j) => (
+      <Text variant="meta" title={formatDateTime(j.queuedAt)}>
+        {fromNow(j.queuedAt)}
+      </Text>
+    ),
+  },
+];
+
+/** The search field: applied after a short pause, focused by "/". */
+function SearchBox({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [draft, setDraft] = useState(value);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => setDraft((d) => (d.trim() === value ? d : value)), [value]);
+  useEffect(() => {
+    if (draft.trim() === value) return;
+    const t = window.setTimeout(() => onChange(draft.trim()), 200);
+    return () => window.clearTimeout(t);
+  }, [draft, value, onChange]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.target instanceof Element && e.target.closest("input, textarea, [contenteditable]")) return;
+      e.preventDefault();
+      input.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  return (
+    <InputGroup className="w-full min-w-0 sm:w-auto sm:min-w-72 sm:flex-1">
+      <InputGroupAddon>
+        <Search className="size-4" />
+      </InputGroupAddon>
+      <InputGroupInput
+        ref={input}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        aria-label="Search jobs"
+        placeholder="Search, or branch:main  host:mac  -job:lint"
+        autoComplete="off"
+        spellCheck={false}
+      />
+      <InputGroupAddon align="inline-end">
+        {draft ? (
+          <InputGroupButton
+            size="icon-xs"
+            aria-label="Clear search"
+            onClick={() => {
+              setDraft("");
+              onChange("");
+            }}
           >
-            <ExternalLink className="size-4" />
-          </a>
-        ) : null}
-      </TableCell>
-    </TableRow>
+            <X />
+          </InputGroupButton>
+        ) : (
+          <Kbd>/</Kbd>
+        )}
+      </InputGroupAddon>
+    </InputGroup>
   );
 }

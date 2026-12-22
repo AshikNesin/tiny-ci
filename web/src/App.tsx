@@ -4,6 +4,7 @@ import {
   Boxes,
   Database,
   FolderGit2,
+  LayoutDashboard,
   Play,
   Route as RouteIcon,
   Server,
@@ -22,13 +23,17 @@ import {
   ShellProvider,
 } from "@groot/shell/lib/shell-config";
 import { selectAuthStatus, useAuthStore } from "@groot/shell/store/auth";
+import { fromNow } from "@/lib/format";
 import { useJobs } from "@/lib/tinyCi";
 import { Login } from "@/pages/auth/Login";
 import { Setup } from "@/pages/auth/Setup";
+import { TopNav } from "@/components/TopNav";
+import { isLive } from "@/lib/jobs";
 import { Jobs } from "@/pages/jobs/Jobs";
+import { Overview } from "@/pages/overview/Overview";
 
-// Route-level code splitting: the Jobs page (the default) ships in the main
-// chunk, the rest load on first visit.
+// Route-level code splitting: Overview and Jobs ship in the main chunk, the
+// rest load on first visit.
 const RouterPage = lazy(() => import("@/pages/router/Router").then((m) => ({ default: m.Router })));
 const BackendsPage = lazy(() =>
   import("@/pages/backends/Backends").then((m) => ({ default: m.Backends })),
@@ -50,44 +55,18 @@ const pageFallback = (
   </div>
 );
 
-/** Every page with a place in the navigation: a route, a sidebar row and a ⌘K entry. */
+/** Each lazy page waits inside the layout, so the top bar never blinks. */
+const lazyPage = (node: ReactNode) => <Suspense fallback={pageFallback}>{node}</Suspense>;
+
+/** Every page with a place in the navigation: a route, a top-bar link and a ⌘K entry. */
 const PAGES: Array<NavDestination & { element: ReactNode; path?: string }> = [
+  { label: "Overview", icon: LayoutDashboard, to: "/overview", primary: true, element: <Overview /> },
   { label: "Jobs", icon: ListChecks, to: "/jobs", primary: true, element: <Jobs /> },
-  {
-    label: "Router",
-    icon: RouteIcon,
-    to: "/router",
-    primary: true,
-    element: <RouterPage />,
-  },
-  {
-    label: "Hosts",
-    icon: Server,
-    to: "/hosts",
-    primary: true,
-    element: <BackendsPage />,
-  },
-  {
-    label: "Profiles",
-    icon: Boxes,
-    to: "/profiles",
-    primary: true,
-    element: <ProfilesPage />,
-  },
-  {
-    label: "Caches",
-    icon: Database,
-    to: "/caches",
-    primary: true,
-    element: <CachesPage />,
-  },
-  {
-    label: "Repositories",
-    icon: FolderGit2,
-    to: "/repos",
-    primary: true,
-    element: <RepositoriesPage />,
-  },
+  { label: "Hosts", icon: Server, to: "/hosts", primary: true, element: lazyPage(<BackendsPage />) },
+  { label: "Router", icon: RouteIcon, to: "/router", primary: true, element: lazyPage(<RouterPage />) },
+  { label: "Repositories", icon: FolderGit2, to: "/repos", primary: true, element: lazyPage(<RepositoriesPage />) },
+  { label: "Profiles", icon: Boxes, to: "/profiles", primary: true, element: lazyPage(<ProfilesPage />) },
+  { label: "Caches", icon: Database, to: "/caches", primary: true, element: lazyPage(<CachesPage />) },
   {
     label: "Settings",
     icon: SettingsIcon,
@@ -100,14 +79,11 @@ const PAGES: Array<NavDestination & { element: ReactNode; path?: string }> = [
 ];
 
 const SHELL_CONFIG: ShellConfig = {
-  brand: { label: "tiny-ci", icon: Workflow, to: "/jobs" },
+  brand: { label: "tiny-ci", icon: Workflow, to: "/overview" },
   nav: PAGES,
 };
 
-/** Jobs are live first, the recently finished ones after. */
-const LIVE_STATES = new Set(["queued", "waiting", "routed", "provisioning", "runner_online", "running"]);
-
-/** The shell layout plus a ⌘K group that jumps straight to any recent job. */
+/** The shell layout under the top bar, plus a ⌘K group that jumps straight to any recent job. */
 function AppLayout() {
   const navigate = useNavigate();
   const signedIn = useAuthStore((s) => selectAuthStatus(s).status === "signedIn");
@@ -117,8 +93,8 @@ function AppLayout() {
     const jobs = data?.jobs ?? [];
     if (!jobs.length) return [];
     const ordered = [
-      ...jobs.filter((job) => LIVE_STATES.has(job.state)),
-      ...jobs.filter((job) => !LIVE_STATES.has(job.state)),
+      ...jobs.filter(isLive),
+      ...jobs.filter((job) => !isLive(job)),
     ].slice(0, 8);
     return [
       {
@@ -127,7 +103,7 @@ function AppLayout() {
           id: `job:${job.id}`,
           label: `${job.repo} · ${job.jobName}`,
           icon: Play,
-          description: job.note || `${job.state.replace(/_/g, " ")} · ${job.profile || "tiny-ci"}`,
+          description: (isLive(job) && job.note) || `${job.headBranch || job.profile} · ${fromNow(job.queuedAt)}`,
           keywords: [job.repo, job.jobName, job.profile, job.backend ?? "", job.state],
           action: "Open job",
           onSelect: () => navigate(`/jobs?job=${job.id}`),
@@ -135,7 +111,7 @@ function AppLayout() {
       },
     ];
   }, [data, navigate, signedIn]);
-  return <Layout commandGroups={groups} />;
+  return <Layout header={<TopNav items={PAGES.filter((p) => p.primary)} />} commandGroups={groups} />;
 }
 
 export default function App() {
@@ -160,7 +136,7 @@ export default function App() {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<Navigate to="/jobs" replace />} />
+                <Route index element={<Navigate to="/overview" replace />} />
                 {/* The page was called Backends; old links still land. */}
                 <Route path="/backends" element={<Navigate to="/hosts" replace />} />
                 {PAGES.map((page) => (
