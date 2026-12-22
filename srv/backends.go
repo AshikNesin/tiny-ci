@@ -105,7 +105,7 @@ func (s *Server) productionBackends(row dbgen.Backend) (backend.Backend, error) 
 			token = string(raw)
 		}
 		return exedev.New(exedev.Options{Token: token, BaseURL: s.exedevBase, HTTP: s.exedevHTTP}), nil
-	case "agent":
+	case "agent", kindSession:
 		return remote.New(s.hub, row.ID), nil
 	}
 	return nil, fmt.Errorf("unknown backend kind %q", row.Kind)

@@ -31,6 +31,7 @@ type workflowJobEvent struct {
 		Name       string   `json:"name"`
 		HTMLURL    string   `json:"html_url"`
 		HeadBranch string   `json:"head_branch"`
+		HeadSHA    string   `json:"head_sha"`
 		Status     string   `json:"status"`
 		Conclusion string   `json:"conclusion"`
 		Labels     []string `json:"labels"`

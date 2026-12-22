@@ -3,11 +3,13 @@
 // serve   the control plane (webhooks, router, scheduler, dashboard)
 // agent   the Mac-side agent (dials out, creates per-job VMs)
 // join    exchange a dashboard join code for an agent token
+// session run a pull request's jobs on the machine its coding agent uses
 // version print the version
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ashiknesin/tiny-ci/agent"
 	"github.com/ashiknesin/tiny-ci/srv"
@@ -34,7 +37,11 @@ func envOr(k, def string) string {
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		code := 1
+		if e := (*agent.ExitError)(nil); errors.As(err, &e) {
+			code = e.Code
+		}
+		os.Exit(code)
 	}
 }
 
@@ -49,6 +56,8 @@ func run(args []string) error {
 		return cmdAgent(args[1:])
 	case "join":
 		return cmdJoin(args[1:])
+	case "session":
+		return cmdSession(args[1:])
 	case "version":
 		fmt.Println("tiny-ci " + version)
 		return nil
@@ -67,6 +76,9 @@ Usage:
   tiny-ci agent [flags]        run the Mac agent
   tiny-ci join <code> [flags]  exchange a join code for an agent token
                                (also: tiny-ci agent join <code> [flags])
+  tiny-ci session start|wait|stop
+                               run a pull request's jobs on this machine
+                               (in a cloud coding session)
   tiny-ci version
 
 Serve flags:
@@ -88,6 +100,20 @@ Join flags:
   -name       machine name shown in the dashboard (default: hostname)
   -install    also install the launchd service (macOS)
   -config     where to store the token (default ~/.config/tiny-ci/agent.json)
+
+Session commands (run them in the repository, on the pull request's branch):
+  start       attach this machine; returns once it is ready, or with exit
+              code 3 when it needs longer (run it again)
+  wait        wait for the current commit's tiny-ci jobs; exit code 0: all
+              passed, 1: one failed, 3: not finished yet (run it again)
+  stop        detach; a job running here is ended
+
+Session flags:
+  -server     control plane base URL (env TINY_CI_SERVER)
+  -timeout    how long start and wait may take (default 9m)
+  -repo, -branch, -sha   default: the git checkout's
+  The session key is read from TINY_CI_SESSION_KEY. Without it, the
+  environment's network secret for the server is expected to supply it.
 `)
 	return nil
 }
@@ -186,6 +212,36 @@ func cmdJoin(args []string) error {
 		args = fs.Args()[1:]
 	}
 	return agent.Join(*server, code, *name, *configPath, *install)
+}
+
+func cmdSession(args []string) error {
+	if len(args) == 0 {
+		return &agent.ExitError{Code: agent.ExitUsage, Msg: "usage: tiny-ci session start|wait|stop"}
+	}
+	fs := flag.NewFlagSet("session "+args[0], flag.ExitOnError)
+	o := agent.SessionOptions{Key: os.Getenv("TINY_CI_SESSION_KEY"), Out: os.Stdout}
+	fs.StringVar(&o.Server, "server", envOr("TINY_CI_SERVER", ""), "control plane base URL")
+	fs.StringVar(&o.Repo, "repo", "", "owner/name (default: the origin remote)")
+	fs.StringVar(&o.Branch, "branch", "", "the pull request's branch (default: the current one)")
+	fs.StringVar(&o.SHA, "sha", "", "commit to wait for (default: HEAD)")
+	fs.StringVar(&o.Image, "image", "", "runner image to fetch (default: the default profile's)")
+	fs.DurationVar(&o.Timeout, "timeout", 9*time.Minute, "how long to wait")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	switch args[0] {
+	case "start":
+		return agent.StartSession(o)
+	case "wait":
+		return agent.WaitJobs(o)
+	case "stop":
+		return agent.StopSession(o)
+	case "run": // the background process start leaves behind
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return agent.RunSession(ctx, o)
+	}
+	return &agent.ExitError{Code: agent.ExitUsage, Msg: "unknown session command " + args[0] + "; use start, wait or stop"}
 }
 
 // flagSet reports whether name was given on the command line.

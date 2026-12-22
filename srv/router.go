@@ -41,7 +41,7 @@ type routeBackend struct {
 type backendSnapshot struct {
 	ID      int64
 	Name    string
-	Kind    string // "exedev" | "agent"
+	Kind    string // "exedev" | "agent" | "session"
 	Arch    string // "arm64" | "amd64" | "either"
 	Enabled bool
 	// Unhealthy: an agent not seen recently, or a backend that failed to
@@ -211,9 +211,11 @@ func repoMatches(match, fullName string) bool {
 }
 
 // eligible: enabled, healthy, architecture-compatible, and allowed for
-// this job's trust level (see jobForRoute.hostAllowed).
+// this job's trust level (see jobForRoute.hostAllowed). A cloud session is
+// never a rule's to give away (sessions.go).
 func eligible(job jobForRoute, b backendSnapshot) bool {
-	return b.Enabled &&
+	return b.Kind != kindSession &&
+		b.Enabled &&
 		!b.Unhealthy &&
 		b.SpendOK &&
 		archOK(job.ProfileArch, b.Arch) &&

@@ -30,6 +30,7 @@ jobs:
 | Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ✅ OrbStack (running real jobs on a Mac mini), ⏳ `container` CLI needs macOS 26 |
 | Mac image handling: pull before start, daily refresh, native arm64 image for `either` profiles (Rosetta only for `amd64` ones), exit reasons in job notes | ✅ |
 | Runner images: `linux-amd64` (exe.dev's exeuntu), native `linux-arm64` (Ubuntu 24.04) and multi-arch `linux`, rebuilt weekly on the latest `actions/runner`, checksum-verified, buildable on the Mac | ✅ ([docs/runner-images.md](docs/runner-images.md)) |
+| Cloud sessions: a Claude cloud session runs its own pull request's jobs on its own machine | ✅ code, ⏳ needs a real GitHub job ([docs/cloud-sessions.md](docs/cloud-sessions.md)) |
 | Fork PR policy, cache trust rule, public-repo placement (SEC-1) | ✅ |
 | Dashboard: Jobs / Router / Hosts / Profiles / Caches / Repositories | ✅ |
 | Missed-webhook redelivery (GH-4), installation/repo resync | ✅ |
@@ -100,6 +101,7 @@ temp dir unless you pass `-db`.
 | | |
 |---|---|
 | [docs/mac-agent.md](docs/mac-agent.md) | Installing and running the Mac agent: launchd, PATH and Docker credentials, logs, upgrades, public repos and fork PRs, known limits |
+| [docs/cloud-sessions.md](docs/cloud-sessions.md) | Running a pull request's jobs on the machine of the coding agent that opened it: setup, the workflow line, who can run code there, limits |
 | [docs/runner-images.md](docs/runner-images.md) | The amd64, arm64 and multi-arch runner images, arch selection on the Mac, image pulls, the weekly `actions/runner` rebuild, building and pushing from the Mac |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Runbook: "runner exited before taking the job", "provision failed", unhealthy hosts, stuck queued runs, blocked image builds |
 | [docs/development.md](docs/development.md) | Code layout, the wire contract, demo mode |
@@ -126,6 +128,8 @@ for the code layout, the wire contract and the demo mode.
   Apple silicon to run. (The **OrbStack** path is verified: a Mac mini
   runs real GitHub jobs through it, with JIT runners, image pulls and the
   native arm64 image.)
+- **Cloud sessions**: a real GitHub job in a Claude cloud session. The
+  checklist is in [docs/cloud-sessions.md](docs/cloud-sessions.md#not-verified-yet).
 - **GitHub**: JIT runner latency at scale. The Mac path has proven that
   the JIT flow works against real GitHub. The fake GitHub used in tests
   implements the endpoints tiny-ci calls.

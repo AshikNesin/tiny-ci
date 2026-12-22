@@ -45,6 +45,7 @@ const FORK_POLICIES: Record<ForkPolicy, { label: string; short: string; desc: st
 interface Draft {
   forkPolicy: ForkPolicy;
   allowHost: boolean;
+  allowSessions: boolean;
   cacheWriteBranches: string;
   allowedProfiles: string;
   concurrencyLimit: string;
@@ -53,6 +54,7 @@ interface Draft {
 const toDraft = (repo: RepoRow): Draft => ({
   forkPolicy: repo.forkPolicy,
   allowHost: repo.allowHost,
+  allowSessions: repo.allowSessions,
   cacheWriteBranches: (repo.cacheWriteBranches ?? []).join(", "),
   allowedProfiles: (repo.allowedProfiles ?? []).join(", "),
   concurrencyLimit: repo.concurrencyLimit ? String(repo.concurrencyLimit) : "",
@@ -63,6 +65,7 @@ function diff(repo: RepoRow, draft: Draft): RepoInput {
   const patch: RepoInput = {};
   if (draft.forkPolicy !== repo.forkPolicy) patch.forkPolicy = draft.forkPolicy;
   if (draft.allowHost !== repo.allowHost) patch.allowHost = draft.allowHost;
+  if (draft.allowSessions !== repo.allowSessions) patch.allowSessions = draft.allowSessions;
   if (parseList(draft.cacheWriteBranches).join(",") !== (repo.cacheWriteBranches ?? []).join(","))
     patch.cacheWriteBranches = parseList(draft.cacheWriteBranches);
   if (parseList(draft.allowedProfiles).join(",") !== (repo.allowedProfiles ?? []).join(","))
@@ -84,7 +87,7 @@ export function Repositories() {
     >
       <Card className="overflow-hidden p-0">
         {isLoading ? (
-          <SkeletonTable columns={7} rows={4} />
+          <SkeletonTable columns={8} rows={4} />
         ) : isError ? (
           <ErrorState
             title="Failed to load repositories"
@@ -109,6 +112,7 @@ export function Repositories() {
                 <TableHead>Repository</TableHead>
                 <TableHead>Fork policy</TableHead>
                 <TableHead>On Mac</TableHead>
+                <TableHead>Cloud sessions</TableHead>
                 <TableHead>Cache write branches</TableHead>
                 <TableHead>Allowed profiles</TableHead>
                 <TableHead>Concurrency</TableHead>
@@ -226,6 +230,22 @@ function RepoRow({ repo }: { repo: RepoRow }) {
             {repo.hostRouteWarning}
           </Text>
         ) : null}
+      </TableCell>
+      <TableCell>
+        <div
+          className="flex items-center gap-2"
+          title="Lets a coding agent's cloud session run its own pull request's jobs. A pass there comes from a machine the agent controls, so keep a merge queue (or another required check on your own hosts) as the gate."
+        >
+          <Switch
+            id={`allow-sessions-${repo.id}`}
+            checked={draft.allowSessions}
+            onCheckedChange={(allowSessions) => setDraft((d) => ({ ...d, allowSessions }))}
+            aria-label={`Allow cloud sessions for ${repo.fullName}`}
+          />
+          <Label htmlFor={`allow-sessions-${repo.id}`} className="text-xs text-muted-foreground">
+            {draft.allowSessions ? "allowed" : "off"}
+          </Label>
+        </div>
       </TableCell>
       <TableCell>
         <Input

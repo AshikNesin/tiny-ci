@@ -139,6 +139,30 @@ export interface Backend {
   hasToken: boolean;
 }
 
+// ---- cloud sessions ----
+
+/** A coding agent's machine attached for one pull request branch. */
+export interface CloudSession {
+  id: number;
+  repo: string;
+  branch: string;
+  host: string;
+  keyName: string;
+  online: boolean;
+  busy: boolean;
+  attachedAt: string;
+  lastSeenAt: string;
+}
+
+/** A key a cloud session attaches with (never the key itself). */
+export interface SessionKey {
+  id: number;
+  name: string;
+  repos: string[];
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
 // ---- profiles ----
 
 export interface Profile {
@@ -179,6 +203,8 @@ export interface RepoRow {
   visibility: "public" | "private";
   forkPolicy: ForkPolicy;
   allowHost: boolean;
+  /** Pull request jobs may run in the cloud session that opened them. */
+  allowSessions: boolean;
   cacheWriteBranches: string[];
   allowedProfiles: string[];
   concurrencyLimit: number;
@@ -224,6 +250,11 @@ export interface BackendInput {
   token?: string;
 }
 
+export interface SessionKeyInput {
+  name: string;
+  repoIds: number[];
+}
+
 export interface ProfileInput {
   description?: string;
   arch?: "arm64" | "amd64" | "either";
@@ -237,6 +268,7 @@ export interface ProfileInput {
 export interface RepoInput {
   forkPolicy?: ForkPolicy;
   allowHost?: boolean;
+  allowSessions?: boolean;
   cacheWriteBranches?: string[];
   allowedProfiles?: string[];
   concurrencyLimit?: number;

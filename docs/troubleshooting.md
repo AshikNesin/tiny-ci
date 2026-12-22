@@ -4,6 +4,9 @@ A runbook for jobs that do not run. Start with the job in the dashboard,
 then the host, then the machine. Commands that touch the Mac run on the Mac
 as the agent's user. Commands that touch GitHub need the `gh` CLI.
 
+For jobs in a coding agent's cloud session, see
+[docs/cloud-sessions.md](cloud-sessions.md#when-something-is-wrong).
+
 ## Read the job first
 
 Open the job on the **Jobs** page. The detail dialog has two parts.

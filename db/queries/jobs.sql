@@ -23,8 +23,8 @@ DELETE FROM profiles WHERE name = ?;
 -- jobs (one row per GitHub workflow job)
 
 -- name: InsertJob :execresult
-INSERT INTO jobs (github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, queued_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO jobs (github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, queued_at, head_sha)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(github_job_id) DO UPDATE SET
     updated_at = CURRENT_TIMESTAMP;
 
@@ -39,6 +39,9 @@ SELECT * FROM jobs WHERE github_job_id = ?;
 
 -- name: ListJobs :many
 SELECT * FROM jobs ORDER BY id DESC LIMIT ?;
+
+-- name: ListJobsBySHA :many
+SELECT * FROM jobs WHERE repo_id = ? AND head_sha = ? ORDER BY id;
 
 -- name: ListJobsByState :many
 SELECT * FROM jobs WHERE state IN (sqlc.slice('states')) ORDER BY id;

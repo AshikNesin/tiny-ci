@@ -30,7 +30,7 @@ const (
 
 // hubEvent is what the hub tells the scheduler about asynchronously.
 type hubEvent struct {
-	Kind       string // "hello", "gone", "exited"
+	Kind       string // "hello", "gone", "exited", "bye" (a session stopped)
 	BackendID  int64
 	AgentID    int64
 	ExternalID string
@@ -38,8 +38,9 @@ type hubEvent struct {
 }
 
 type agentConn struct {
-	agentID   int64
+	agentID   int64 // 0 for a cloud session
 	backendID int64
+	session   bool
 	conn      *websocket.Conn
 	writeMu   sync.Mutex
 
@@ -72,7 +73,7 @@ func (c *agentConn) send(ctx context.Context, f backend.Frame) error {
 type agentHub struct {
 	s  *Server
 	mu sync.Mutex
-	// conns by agent row id.
+	// conns by connKey.
 	conns map[int64]*agentConn
 	// waiters for request/response frames by (backend, instance external
 	// id): an agent can only ever answer for its own backend's VMs. Each
@@ -264,17 +265,58 @@ func (h *agentHub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		slots:     int(agent.Slots),
 		vmTool:    agent.VmTool,
 	}
+	h.serveConn(c)
+	slog.Info("agent hub: agent connected", "agent", agent.Name, "backend", agent.BackendID)
+}
+
+// connKey: agents by their row id, cloud sessions by their (negated)
+// backend id.
+func (c *agentConn) connKey() int64 {
+	if c.session {
+		return -c.backendID
+	}
+	return c.agentID
+}
+
+// serveConn registers a connection, replacing an older one from the same
+// client, and starts its loops.
+func (h *agentHub) serveConn(c *agentConn) {
 	h.mu.Lock()
-	old := h.conns[agent.ID]
-	h.conns[agent.ID] = c
+	old := h.conns[c.connKey()]
+	h.conns[c.connKey()] = c
 	h.mu.Unlock()
 	if old != nil {
 		_ = old.conn.Close(websocket.StatusGoingAway, "replaced by a new connection")
 	}
-	slog.Info("agent hub: agent connected", "agent", agent.Name, "backend", agent.BackendID)
-
 	go h.readLoop(c)
 	go h.pingLoop(c)
+}
+
+// closeBackend drops a backend's connection, if any.
+func (h *agentHub) closeBackend(backendID int64, why string) {
+	if c := h.connFor(backendID); c != nil {
+		h.dropConn(c, why)
+	}
+}
+
+// seen records that a client is alive.
+func (h *agentHub) seen(ctx context.Context, c *agentConn, f backend.Frame) {
+	q := dbgen.New(h.s.DB)
+	now := time.Now()
+	if c.session {
+		_ = q.TouchCISession(ctx, dbgen.TouchCISessionParams{LastSeenAt: now, BackendID: c.backendID})
+	} else {
+		if f.Type == "hello" {
+			_ = q.AgentHello(ctx, dbgen.AgentHelloParams{
+				Slots: int64(f.Slots), Version: f.Version, VmTool: f.VMTool,
+				LastSeenAt: &now, ID: c.agentID,
+			})
+		}
+		_ = q.TouchAgent(ctx, dbgen.TouchAgentParams{LastSeenAt: &now, ID: c.agentID})
+	}
+	if f.Type == "hello" {
+		h.pushEvent(hubEvent{Kind: "hello", BackendID: c.backendID, AgentID: c.agentID})
+	}
 }
 
 func (h *agentHub) readLoop(c *agentConn) {
@@ -305,16 +347,10 @@ func (h *agentHub) readLoop(c *agentConn) {
 				c.helloName = f.Name
 			}
 			c.mu.Unlock()
-			q := dbgen.New(h.s.DB)
-			if f.Type == "hello" {
-				_ = q.AgentHello(ctx, dbgen.AgentHelloParams{
-					Slots: int64(f.Slots), Version: f.Version, VmTool: f.VMTool,
-					LastSeenAt: timePtr(time.Now()), ID: c.agentID,
-				})
-				h.pushEvent(hubEvent{Kind: "hello", BackendID: c.backendID, AgentID: c.agentID})
-				_ = q.TouchAgent(ctx, dbgen.TouchAgentParams{LastSeenAt: timePtr(time.Now()), ID: c.agentID})
-			} else {
-				_ = q.TouchAgent(ctx, dbgen.TouchAgentParams{LastSeenAt: timePtr(time.Now()), ID: c.agentID})
+			h.seen(ctx, c, f)
+		case "bye":
+			if c.session {
+				h.pushEvent(hubEvent{Kind: "bye", BackendID: c.backendID})
 			}
 		case "created", "destroyed", "vms":
 			h.notifyWaiters(c.backendID, f)
@@ -348,9 +384,9 @@ func (h *agentHub) pingLoop(c *agentConn) {
 
 func (h *agentHub) dropConn(c *agentConn, why string) {
 	h.mu.Lock()
-	current := h.conns[c.agentID] == c
+	current := h.conns[c.connKey()] == c
 	if current {
-		delete(h.conns, c.agentID)
+		delete(h.conns, c.connKey())
 	}
 	h.mu.Unlock()
 	_ = c.conn.Close(websocket.StatusNormalClosure, why)

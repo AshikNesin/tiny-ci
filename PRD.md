@@ -220,6 +220,10 @@ flowchart TD
 - **Overflow wait:** how long a job waits for the preferred backend before trying the next. Zero means overflow immediately.
 - **Health:** an offline agent, or a backend that failed to provision three times in a row, is skipped and retried with backoff.
 
+### Cloud sessions come first
+
+A coding agent's cloud session can attach its own machine for its own pull request. A job labelled `tiny-ci-pr-<number>` (or `tiny-ci-<profile>-pr-<number>`) goes to the session attached for that repository and branch before the rules are read; without one it follows the rules as if it said `tiny-ci`. It is the one place where placement depends on the branch, and it is safe only because the runner carries the pull request's own label, refuses any other job before its first step, and is destroyed if a stranger's job takes it. See [docs/cloud-sessions.md](docs/cloud-sessions.md).
+
 ### Two limits to know about
 
 - **Architecture.** The Mac mini is arm64. If exe.dev VMs are x86-64 (to confirm in the spike), a Linux job that overflows from the Mac to exe.dev changes CPU architecture. Each profile declares its architecture, and fallback only considers backends that can provide it. A profile can say "either" for jobs that do not care, such as `go test` or `npm test`.
@@ -480,6 +484,7 @@ All transitions are rows in SQLite, so a control plane restart resumes where it 
 | `github_app`, `installations`, `repos` | The App, where it is installed, and per-repo settings: visibility, fork policy, allowed profiles, cache-write branches. |
 | `backends`, `agents` | exe.dev connection and Mac agents: sealed token or hashed agent token, slots, health, last seen. |
 | `profiles`, `images` | Machine shapes and the built image per profile and backend, with runner version. |
+| `session_keys`, `ci_sessions` | Hashed keys cloud sessions attach with, and the sessions themselves (each is also a `backends` row of kind `session`). |
 | `routes` | Ordered rules: match fields, backend order, overflow wait, caps. |
 | `jobs`, `instances` | One row per GitHub job and one per VM, with state, timings, runner name and the link between them. |
 | `caches` | Per repo and backend: location, size, last write, last use. |

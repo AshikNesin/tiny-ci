@@ -170,6 +170,36 @@ func (q *Queries) CreateBackend(ctx context.Context, arg CreateBackendParams) (s
 	)
 }
 
+const createCISession = `-- name: CreateCISession :exec
+INSERT INTO ci_sessions (backend_id, client_id, key_id, repo_id, branch, host, version, last_seen_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type CreateCISessionParams struct {
+	BackendID  int64     `json:"backend_id"`
+	ClientID   string    `json:"client_id"`
+	KeyID      int64     `json:"key_id"`
+	RepoID     int64     `json:"repo_id"`
+	Branch     string    `json:"branch"`
+	Host       string    `json:"host"`
+	Version    string    `json:"version"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+}
+
+func (q *Queries) CreateCISession(ctx context.Context, arg CreateCISessionParams) error {
+	_, err := q.db.ExecContext(ctx, createCISession,
+		arg.BackendID,
+		arg.ClientID,
+		arg.KeyID,
+		arg.RepoID,
+		arg.Branch,
+		arg.Host,
+		arg.Version,
+		arg.LastSeenAt,
+	)
+	return err
+}
+
 const createCacheIfMissing = `-- name: CreateCacheIfMissing :exec
 INSERT INTO caches (repo_id, backend_id, location) VALUES (?, ?, ?)
 ON CONFLICT(repo_id, backend_id) DO NOTHING
@@ -268,6 +298,22 @@ type CreateSessionParams struct {
 func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) error {
 	_, err := q.db.ExecContext(ctx, createSession, arg.TokenHash, arg.CreatedAt, arg.ExpiresAt)
 	return err
+}
+
+const createSessionKey = `-- name: CreateSessionKey :execresult
+
+INSERT INTO session_keys (name, key_hash, repo_ids) VALUES (?, ?, ?)
+`
+
+type CreateSessionKeyParams struct {
+	Name    string `json:"name"`
+	KeyHash string `json:"key_hash"`
+	RepoIds string `json:"repo_ids"`
+}
+
+// session keys and CI sessions (srv/sessions.go)
+func (q *Queries) CreateSessionKey(ctx context.Context, arg CreateSessionKeyParams) (sql.Result, error) {
+	return q.db.ExecContext(ctx, createSessionKey, arg.Name, arg.KeyHash, arg.RepoIds)
 }
 
 const deleteAgent = `-- name: DeleteAgent :exec
@@ -428,6 +474,23 @@ func (q *Queries) DeliverySeen(ctx context.Context, id string) (int64, error) {
 	return count, err
 }
 
+const endCISession = `-- name: EndCISession :execrows
+UPDATE ci_sessions SET ended_at = ? WHERE backend_id = ? AND ended_at IS NULL
+`
+
+type EndCISessionParams struct {
+	EndedAt   *time.Time `json:"ended_at"`
+	BackendID int64      `json:"backend_id"`
+}
+
+func (q *Queries) EndCISession(ctx context.Context, arg EndCISessionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, endCISession, arg.EndedAt, arg.BackendID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const getAgentByToken = `-- name: GetAgentByToken :one
 SELECT id, backend_id, name, token_hash, slots, version, vm_tool, online, last_seen_at, created_at FROM agents WHERE token_hash = ?
 `
@@ -504,6 +567,50 @@ func (q *Queries) GetBackendByName(ctx context.Context, name string) (Backend, e
 	return i, err
 }
 
+const getCISession = `-- name: GetCISession :one
+SELECT backend_id, client_id, key_id, repo_id, branch, host, version, attached_at, last_seen_at, ended_at FROM ci_sessions WHERE backend_id = ?
+`
+
+func (q *Queries) GetCISession(ctx context.Context, backendID int64) (CiSession, error) {
+	row := q.db.QueryRowContext(ctx, getCISession, backendID)
+	var i CiSession
+	err := row.Scan(
+		&i.BackendID,
+		&i.ClientID,
+		&i.KeyID,
+		&i.RepoID,
+		&i.Branch,
+		&i.Host,
+		&i.Version,
+		&i.AttachedAt,
+		&i.LastSeenAt,
+		&i.EndedAt,
+	)
+	return i, err
+}
+
+const getCISessionByClient = `-- name: GetCISessionByClient :one
+SELECT backend_id, client_id, key_id, repo_id, branch, host, version, attached_at, last_seen_at, ended_at FROM ci_sessions WHERE client_id = ?
+`
+
+func (q *Queries) GetCISessionByClient(ctx context.Context, clientID string) (CiSession, error) {
+	row := q.db.QueryRowContext(ctx, getCISessionByClient, clientID)
+	var i CiSession
+	err := row.Scan(
+		&i.BackendID,
+		&i.ClientID,
+		&i.KeyID,
+		&i.RepoID,
+		&i.Branch,
+		&i.Host,
+		&i.Version,
+		&i.AttachedAt,
+		&i.LastSeenAt,
+		&i.EndedAt,
+	)
+	return i, err
+}
+
 const getCache = `-- name: GetCache :one
 
 SELECT repo_id, backend_id, location, size_bytes, hits, misses, last_write_at, last_use_at, updated_at FROM caches WHERE repo_id = ? AND backend_id = ?
@@ -569,7 +676,7 @@ func (q *Queries) GetGithubApp(ctx context.Context) (GithubApp, error) {
 }
 
 const getRepo = `-- name: GetRepo :one
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at FROM repos WHERE id = ?
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions FROM repos WHERE id = ?
 `
 
 func (q *Queries) GetRepo(ctx context.Context, id int64) (Repo, error) {
@@ -591,12 +698,13 @@ func (q *Queries) GetRepo(ctx context.Context, id int64) (Repo, error) {
 		&i.UpdatedAt,
 		&i.CreatedAt,
 		&i.ForkSeenAt,
+		&i.AllowSessions,
 	)
 	return i, err
 }
 
 const getRepoByFullName = `-- name: GetRepoByFullName :one
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at FROM repos WHERE full_name = ?
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions FROM repos WHERE full_name = ?
 `
 
 func (q *Queries) GetRepoByFullName(ctx context.Context, fullName string) (Repo, error) {
@@ -618,6 +726,7 @@ func (q *Queries) GetRepoByFullName(ctx context.Context, fullName string) (Repo,
 		&i.UpdatedAt,
 		&i.CreatedAt,
 		&i.ForkSeenAt,
+		&i.AllowSessions,
 	)
 	return i, err
 }
@@ -638,6 +747,25 @@ func (q *Queries) GetRoute(ctx context.Context, id int64) (Route, error) {
 		&i.BackendsJson,
 		&i.OverflowWaitSeconds,
 		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getSessionKeyByHash = `-- name: GetSessionKeyByHash :one
+SELECT id, name, key_hash, repo_ids, created_at, last_used_at, revoked_at FROM session_keys WHERE key_hash = ? AND revoked_at IS NULL
+`
+
+func (q *Queries) GetSessionKeyByHash(ctx context.Context, keyHash string) (SessionKey, error) {
+	row := q.db.QueryRowContext(ctx, getSessionKeyByHash, keyHash)
+	var i SessionKey
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.KeyHash,
+		&i.RepoIds,
+		&i.CreatedAt,
+		&i.LastUsedAt,
+		&i.RevokedAt,
 	)
 	return i, err
 }
@@ -776,10 +904,44 @@ func (q *Queries) ListAudit(ctx context.Context) ([]AuditLog, error) {
 	return items, nil
 }
 
-const listBackends = `-- name: ListBackends :many
-SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at, updated_at FROM backends ORDER BY id
+const listBackendNames = `-- name: ListBackendNames :many
+SELECT id, name FROM backends
 `
 
+type ListBackendNamesRow struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+func (q *Queries) ListBackendNames(ctx context.Context) ([]ListBackendNamesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listBackendNames)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListBackendNamesRow{}
+	for rows.Next() {
+		var i ListBackendNamesRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listBackends = `-- name: ListBackends :many
+SELECT id, kind, name, enabled, slots, arch, spend_cap_cents, spend_month, spend_cents, sealed_token, health_state, health_note, consecutive_failures, created_at, updated_at FROM backends WHERE NOT (kind = 'session' AND enabled = 0) ORDER BY id
+`
+
+// Every backend that can take a job: ended sessions keep their row (old
+// jobs name it) but are disabled for good, and left out here.
 func (q *Queries) ListBackends(ctx context.Context) ([]Backend, error) {
 	rows, err := q.db.QueryContext(ctx, listBackends)
 	if err != nil {
@@ -870,6 +1032,37 @@ func (q *Queries) ListCaches(ctx context.Context) ([]ListCachesRow, error) {
 	return items, nil
 }
 
+const listEndedSessionsWithInstances = `-- name: ListEndedSessionsWithInstances :many
+SELECT DISTINCT s.backend_id FROM ci_sessions s
+JOIN instances i ON i.backend_id = s.backend_id
+WHERE s.ended_at IS NOT NULL AND i.state != 'destroyed'
+`
+
+// Ended sessions that still have a live VM row: a job whose VM came up
+// while its session was ending.
+func (q *Queries) ListEndedSessionsWithInstances(ctx context.Context) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, listEndedSessionsWithInstances)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var backend_id int64
+		if err := rows.Scan(&backend_id); err != nil {
+			return nil, err
+		}
+		items = append(items, backend_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listInstallations = `-- name: ListInstallations :many
 SELECT id, account_login, account_type, removed_at, created_at FROM installations ORDER BY id
 `
@@ -903,8 +1096,46 @@ func (q *Queries) ListInstallations(ctx context.Context) ([]Installation, error)
 	return items, nil
 }
 
+const listLiveCISessions = `-- name: ListLiveCISessions :many
+SELECT backend_id, client_id, key_id, repo_id, branch, host, version, attached_at, last_seen_at, ended_at FROM ci_sessions WHERE ended_at IS NULL ORDER BY backend_id
+`
+
+func (q *Queries) ListLiveCISessions(ctx context.Context) ([]CiSession, error) {
+	rows, err := q.db.QueryContext(ctx, listLiveCISessions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CiSession{}
+	for rows.Next() {
+		var i CiSession
+		if err := rows.Scan(
+			&i.BackendID,
+			&i.ClientID,
+			&i.KeyID,
+			&i.RepoID,
+			&i.Branch,
+			&i.Host,
+			&i.Version,
+			&i.AttachedAt,
+			&i.LastSeenAt,
+			&i.EndedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRepos = `-- name: ListRepos :many
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at FROM repos ORDER BY full_name
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions FROM repos ORDER BY full_name
 `
 
 func (q *Queries) ListRepos(ctx context.Context) ([]Repo, error) {
@@ -932,6 +1163,7 @@ func (q *Queries) ListRepos(ctx context.Context) ([]Repo, error) {
 			&i.UpdatedAt,
 			&i.CreatedAt,
 			&i.ForkSeenAt,
+			&i.AllowSessions,
 		); err != nil {
 			return nil, err
 		}
@@ -968,6 +1200,41 @@ func (q *Queries) ListRoutes(ctx context.Context) ([]Route, error) {
 			&i.BackendsJson,
 			&i.OverflowWaitSeconds,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSessionKeys = `-- name: ListSessionKeys :many
+SELECT id, name, key_hash, repo_ids, created_at, last_used_at, revoked_at FROM session_keys WHERE revoked_at IS NULL ORDER BY id
+`
+
+func (q *Queries) ListSessionKeys(ctx context.Context) ([]SessionKey, error) {
+	rows, err := q.db.QueryContext(ctx, listSessionKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SessionKey{}
+	for rows.Next() {
+		var i SessionKey
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.KeyHash,
+			&i.RepoIds,
+			&i.CreatedAt,
+			&i.LastUsedAt,
+			&i.RevokedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1033,6 +1300,38 @@ func (q *Queries) PurgeOldDeliveries(ctx context.Context, receivedAt time.Time) 
 	return err
 }
 
+const resumeCISession = `-- name: ResumeCISession :exec
+UPDATE ci_sessions SET ended_at = NULL, version = ?, last_seen_at = ? WHERE backend_id = ?
+`
+
+type ResumeCISessionParams struct {
+	Version    string    `json:"version"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+	BackendID  int64     `json:"backend_id"`
+}
+
+func (q *Queries) ResumeCISession(ctx context.Context, arg ResumeCISessionParams) error {
+	_, err := q.db.ExecContext(ctx, resumeCISession, arg.Version, arg.LastSeenAt, arg.BackendID)
+	return err
+}
+
+const revokeSessionKey = `-- name: RevokeSessionKey :execrows
+UPDATE session_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL
+`
+
+type RevokeSessionKeyParams struct {
+	RevokedAt *time.Time `json:"revoked_at"`
+	ID        int64      `json:"id"`
+}
+
+func (q *Queries) RevokeSessionKey(ctx context.Context, arg RevokeSessionKeyParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, revokeSessionKey, arg.RevokedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const sessionByHash = `-- name: SessionByHash :one
 SELECT token_hash, created_at, expires_at FROM sessions WHERE token_hash = ? AND expires_at > ?
 `
@@ -1061,6 +1360,20 @@ type SetAgentOnlineParams struct {
 
 func (q *Queries) SetAgentOnline(ctx context.Context, arg SetAgentOnlineParams) error {
 	_, err := q.db.ExecContext(ctx, setAgentOnline, arg.Online, arg.LastSeenAt, arg.ID)
+	return err
+}
+
+const setBackendEnabled = `-- name: SetBackendEnabled :exec
+UPDATE backends SET enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+`
+
+type SetBackendEnabledParams struct {
+	Enabled int64 `json:"enabled"`
+	ID      int64 `json:"id"`
+}
+
+func (q *Queries) SetBackendEnabled(ctx context.Context, arg SetBackendEnabledParams) error {
+	_, err := q.db.ExecContext(ctx, setBackendEnabled, arg.Enabled, arg.ID)
 	return err
 }
 
@@ -1218,6 +1531,20 @@ func (q *Queries) TouchAgent(ctx context.Context, arg TouchAgentParams) error {
 	return err
 }
 
+const touchCISession = `-- name: TouchCISession :exec
+UPDATE ci_sessions SET last_seen_at = ? WHERE backend_id = ?
+`
+
+type TouchCISessionParams struct {
+	LastSeenAt time.Time `json:"last_seen_at"`
+	BackendID  int64     `json:"backend_id"`
+}
+
+func (q *Queries) TouchCISession(ctx context.Context, arg TouchCISessionParams) error {
+	_, err := q.db.ExecContext(ctx, touchCISession, arg.LastSeenAt, arg.BackendID)
+	return err
+}
+
 const touchCacheUse = `-- name: TouchCacheUse :exec
 UPDATE caches SET hits = hits + ?, misses = misses + 1 - ?, last_use_at = ?,
     updated_at = CURRENT_TIMESTAMP
@@ -1240,6 +1567,20 @@ func (q *Queries) TouchCacheUse(ctx context.Context, arg TouchCacheUseParams) er
 		arg.RepoID,
 		arg.BackendID,
 	)
+	return err
+}
+
+const touchSessionKey = `-- name: TouchSessionKey :exec
+UPDATE session_keys SET last_used_at = ? WHERE id = ?
+`
+
+type TouchSessionKeyParams struct {
+	LastUsedAt *time.Time `json:"last_used_at"`
+	ID         int64      `json:"id"`
+}
+
+func (q *Queries) TouchSessionKey(ctx context.Context, arg TouchSessionKeyParams) error {
+	_, err := q.db.ExecContext(ctx, touchSessionKey, arg.LastUsedAt, arg.ID)
 	return err
 }
 
@@ -1274,7 +1615,8 @@ func (q *Queries) UpdateBackend(ctx context.Context, arg UpdateBackendParams) er
 const updateRepoSettings = `-- name: UpdateRepoSettings :exec
 UPDATE repos SET
     fork_policy = ?, allow_host = ?, cache_write_branches = ?,
-    allowed_profiles = ?, concurrency_limit = ?, updated_at = CURRENT_TIMESTAMP
+    allowed_profiles = ?, concurrency_limit = ?, allow_sessions = ?,
+    updated_at = CURRENT_TIMESTAMP
 WHERE id = ?
 `
 
@@ -1284,6 +1626,7 @@ type UpdateRepoSettingsParams struct {
 	CacheWriteBranches string `json:"cache_write_branches"`
 	AllowedProfiles    string `json:"allowed_profiles"`
 	ConcurrencyLimit   int64  `json:"concurrency_limit"`
+	AllowSessions      int64  `json:"allow_sessions"`
 	ID                 int64  `json:"id"`
 }
 
@@ -1294,6 +1637,7 @@ func (q *Queries) UpdateRepoSettings(ctx context.Context, arg UpdateRepoSettings
 		arg.CacheWriteBranches,
 		arg.AllowedProfiles,
 		arg.ConcurrencyLimit,
+		arg.AllowSessions,
 		arg.ID,
 	)
 	return err

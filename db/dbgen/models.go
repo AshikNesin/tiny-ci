@@ -59,6 +59,19 @@ type Cach struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
+type CiSession struct {
+	BackendID  int64      `json:"backend_id"`
+	ClientID   string     `json:"client_id"`
+	KeyID      int64      `json:"key_id"`
+	RepoID     int64      `json:"repo_id"`
+	Branch     string     `json:"branch"`
+	Host       string     `json:"host"`
+	Version    string     `json:"version"`
+	AttachedAt time.Time  `json:"attached_at"`
+	LastSeenAt time.Time  `json:"last_seen_at"`
+	EndedAt    *time.Time `json:"ended_at"`
+}
+
 type Config struct {
 	Key       string    `json:"key"`
 	Value     string    `json:"value"`
@@ -142,6 +155,7 @@ type Job struct {
 	CleanedAt     *time.Time `json:"cleaned_at"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
+	HeadSha       string     `json:"head_sha"`
 }
 
 type JobEvent struct {
@@ -195,6 +209,7 @@ type Repo struct {
 	UpdatedAt          time.Time  `json:"updated_at"`
 	CreatedAt          time.Time  `json:"created_at"`
 	ForkSeenAt         *time.Time `json:"fork_seen_at"`
+	AllowSessions      int64      `json:"allow_sessions"`
 }
 
 type Route struct {
@@ -212,4 +227,14 @@ type Session struct {
 	TokenHash string    `json:"token_hash"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type SessionKey struct {
+	ID         int64      `json:"id"`
+	Name       string     `json:"name"`
+	KeyHash    string     `json:"key_hash"`
+	RepoIds    string     `json:"repo_ids"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	RevokedAt  *time.Time `json:"revoked_at"`
 }

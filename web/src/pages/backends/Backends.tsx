@@ -29,6 +29,7 @@ import { ArchBadge, BackendKindBadge } from "@/components/badges";
 import { formatCents, fromNow } from "@/lib/format";
 import type { AgentInfo, Backend } from "@/lib/types";
 import { AddBackendDialog, JoinCommand } from "./AddBackendDialog";
+import { CloudSessions } from "./CloudSessions";
 
 const HEALTH_BADGE = {
   ok: { status: "success", label: "healthy" },
@@ -84,6 +85,7 @@ export function Backends() {
       ) : (
         backends.map((backend) => <BackendCard key={backend.id} backend={backend} />)
       )}
+      <CloudSessions />
     </PageLayout>
   );
 }

@@ -24,6 +24,8 @@ srv/               the control plane
   scheduler.go     job lifecycle, reaper, reconcile, backend health
   agent_hub.go     WebSocket endpoint for Mac agents
   agent_join.go    POST /api/agent/join (one-time code → token)
+  labels.go        runs-on labels: tiny-ci[-<profile>][-pr-<number>]
+  sessions.go      cloud sessions: keys, attach, matching, retirement
   secrets.go       aes:/plain: sealed secrets (TINY_CI_SECRET_KEY)
   spa.go           embedded UI serving
   dev.go           demo mode (fake GitHub + fake VMs; never in production)
@@ -32,7 +34,8 @@ backend/
   exedev/          exe.dev HTTPS API client (spike-pending shapes)
   remote/          drives a Mac agent through the hub as a Backend
   fake/            in-memory backend for tests and -demo
-agent/             the Mac side: dial-out loop, VM managers, join, launchd
+agent/             the Mac side: dial-out loop, VM managers, join, launchd;
+                   session*.go + vm_docker.go: `tiny-ci session` in a cloud session
 db/                migrations + sqlc queries; db/dbgen is generated
 web/               React UI on the vendored groot shell, embedded at build
 ```
