@@ -25,7 +25,10 @@ export type Conclusion =
   | "cancelled"
   | "timed_out"
   | "skipped"
-  | "startup_failure";
+  | "startup_failure"
+  | "neutral"
+  | "action_required"
+  | "stale";
 
 export type CacheMode = "read-write" | "read-only" | "none";
 
@@ -48,6 +51,11 @@ export interface Job {
   startedAt: string | null;
   finishedAt: string | null;
   htmlUrl: string;
+  headBranch: string;
+  /** The workflow's event: push, pull_request, … */
+  event: string;
+  /** The fork a pull request came from; '' otherwise. */
+  forkFullName: string;
 }
 
 export interface JobStats {
@@ -75,9 +83,6 @@ export interface Instance {
 export interface JobDetail extends Job {
   labels: string[];
   backendId: number | null;
-  headBranch: string;
-  event: string;
-  forkFullName: string;
   attempts: number;
   instance: Instance | null;
   events: JobEvent[];

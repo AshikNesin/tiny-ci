@@ -24,6 +24,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -265,23 +266,53 @@ func seedDemoConfig(q *dbgen.Queries) error {
 	return nil
 }
 
-// seedDemoHistory: a handful of finished jobs so the Jobs page is alive
-// immediately.
+// seedDemoHistory: a day of finished jobs, so the Overview and Jobs pages
+// are alive immediately.
 func seedDemoHistory(db *sql.DB) error {
 	ctx := context.Background()
 	q := dbgen.New(db)
 	ledger := jobLedger{db: db}
-	history := []struct {
+	type past struct {
 		repo, profile, job, conclusion, backend string
-		minutesAgo                              int
-	}{
-		{"ashiknesin/tiny-ci", "default", "test", "success", "Mac mini", 14},
-		{"ashiknesin/tiny-ci", "default", "lint", "success", "Mac mini", 14},
-		{"ashiknesin/release-hub", "large", "build-web", "success", "exe.dev sandbox", 26},
-		{"ashiknesin/release-hub", "default", "test", "failure", "Mac mini", 41},
-		{"ashiknesin/playground", "default", "test", "success", "exe.dev sandbox", 55},
-		{"ashiknesin/playground", "default", "fork-pr", "success", "exe.dev sandbox", 70},
+		minutesAgo, seconds, waited             int
 	}
+	history := []past{
+		{"ashiknesin/tiny-ci", "default", "test", "success", "Mac mini", 14, 74, 3},
+		{"ashiknesin/tiny-ci", "default", "lint", "success", "Mac mini", 14, 21, 3},
+		{"ashiknesin/release-hub", "large", "build-web", "success", "exe.dev sandbox", 26, 143, 6},
+		{"ashiknesin/release-hub", "default", "test", "failure", "Mac mini", 41, 58, 3},
+		{"ashiknesin/playground", "default", "test", "success", "exe.dev sandbox", 55, 66, 5},
+		{"ashiknesin/playground", "default", "fork-pr", "success", "exe.dev sandbox", 70, 39, 5},
+	}
+	// The rest of the day, the same on every run: busy hours around a quiet
+	// stretch 10 to 16 hours ago.
+	rng := rand.New(rand.NewPCG(7, 11))
+	jobs := []string{"test", "lint", "build", "integration", "e2e", "docs"}
+	for hour := 1; hour < 24; hour++ {
+		n := 1 + rng.IntN(7)
+		if hour > 9 && hour < 17 {
+			n = rng.IntN(2)
+		}
+		for range n {
+			repo := demoRepos[rng.IntN(len(demoRepos))]
+			p := past{
+				repo: repo.Owner + "/" + repo.Name, profile: "default", job: jobs[rng.IntN(len(jobs))],
+				conclusion: "success", backend: "Mac mini",
+				minutesAgo: hour*60 + 10 + rng.IntN(50), seconds: 18 + rng.IntN(170), waited: 2 + rng.IntN(9),
+			}
+			if repo.Visibility == "public" || rng.IntN(4) == 0 {
+				p.backend = "exe.dev sandbox"
+			}
+			switch rng.IntN(12) {
+			case 0:
+				p.conclusion = "failure"
+			case 1:
+				p.conclusion = "cancelled"
+			}
+			history = append(history, p)
+		}
+	}
+	slices.SortStableFunc(history, func(a, b past) int { return b.minutesAgo - a.minutesAgo })
 	backends, _ := q.ListBackends(ctx)
 	byName := map[string]int64{}
 	for _, b := range backends {
@@ -295,14 +326,14 @@ func seedDemoHistory(db *sql.DB) error {
 	for i, h := range history {
 		repo := repoByName[h.repo]
 		queued := time.Now().Add(-time.Duration(h.minutesAgo) * time.Minute)
-		started := queued.Add(3 * time.Second)
-		finished := started.Add(time.Duration(20+i*9) * time.Second)
+		started := queued.Add(time.Duration(h.waited) * time.Second)
+		finished := started.Add(time.Duration(h.seconds) * time.Second)
 		cleaned := finished.Add(2 * time.Second)
 		var hit int64 = 1
 		if i%3 == 0 {
 			hit = 0
 		}
-		name := "tci-8" + strconv.Itoa(i)
+		name := "tci-" + strconv.Itoa(8000+i)
 		runnerID := int64(600000 + i)
 		res, err := q.InsertJob(ctx, dbgen.InsertJobParams{
 			GithubJobID: 800000 + int64(i), RepoID: repo.ID, FullName: h.repo,
@@ -347,6 +378,15 @@ func seedDemoHistory(db *sql.DB) error {
 				return fmt.Errorf("demo history %s→%s: %v", m.From, m.To, err)
 			}
 		}
+		// The moves happened then, not now.
+		for state, at := range map[string]time.Time{
+			"queued": queued, "provisioning": queued.Add(time.Second), "runner_online": started.Add(-time.Second),
+			"running": started, "completed": finished, "cleaned": cleaned,
+		} {
+			if _, err := db.ExecContext(ctx, "UPDATE job_events SET at = ? WHERE job_id = ? AND state = ?", at.UTC(), jobID, state); err != nil {
+				return err
+			}
+		}
 		cacheMode := "read-write"
 		if h.repo == "ashiknesin/playground" {
 			cacheMode = "read-only"
@@ -370,7 +410,7 @@ func seedDemoHistory(db *sql.DB) error {
 		_ = q.TouchCacheUse(ctx, dbgen.TouchCacheUseParams{Hits: 3, Misses: 1, LastUseAt: &finished, RepoID: repo.ID, BackendID: bid})
 		if h.conclusion == "success" {
 			_ = q.SetCacheWrite(ctx, dbgen.SetCacheWriteParams{
-				Location: "cache", SizeBytes: int64(400_000_000 + i*313_000_000),
+				Location: "cache", SizeBytes: int64(400_000_000 + i%5*313_000_000),
 				LastWriteAt: &finished, RepoID: repo.ID, BackendID: bid,
 			})
 		}

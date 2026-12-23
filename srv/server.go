@@ -1,6 +1,7 @@
 package srv
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io/fs"
@@ -109,8 +110,10 @@ func (s *Server) setUpDatabase(dbPath string) error {
 	return nil
 }
 
-// Serve starts the HTTP server with the configured routes.
-func (s *Server) Serve(addr string) error {
+// Serve runs the HTTP server with the configured routes until ctx ends, then
+// lets requests in flight finish. Jobs outlive it: their runners talk to
+// GitHub directly, and the next start picks them up from the database.
+func (s *Server) Serve(ctx context.Context, addr string) error {
 	s.Start()
 	defer s.Stop()
 	stype := "exedev + agent"
@@ -127,5 +130,19 @@ func (s *Server) Serve(addr string) error {
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 	}
-	return srv.ListenAndServe()
+	failed := make(chan error, 1)
+	go func() { failed <- srv.ListenAndServe() }()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	slog.Info("stopping tiny-ci")
+	grace, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(grace); err != nil {
+		_ = srv.Close()
+		return fmt.Errorf("stopped with requests still running: %w", err)
+	}
+	return nil
 }

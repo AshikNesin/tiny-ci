@@ -70,8 +70,10 @@ the `backends` table, `/api/v1/backends`). "Runner" always means GitHub's
 one-job runner inside a VM.
 
 Same stack as release-hub: React + Vite on the vendored groot kit and
-shell (sidebar, ⌘K, settings, theme), polling `/api/v1` with react-query
-(jobs every 2 s, hosts 5 s, the rest 15 s). The shell's auth store is
+shell (⌘K, settings, theme) under its own top bar (`components/TopNav.tsx`), polling `/api/v1` with react-query
+(jobs every 2 s, hosts and cloud sessions 5 s, the Overview's longer job list 10 s, the
+rest 15 s). A job's result in words (`passed`, not the scheduler's
+`cleaned`) comes from `outcome` in `web/src/lib/jobs.ts`. The shell's auth store is
 the password-only single-admin override. `make dev` runs the Go API on
 :9700 and Vite on :5173 (proxying /api, /webhook and /health).
 

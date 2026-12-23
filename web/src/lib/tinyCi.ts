@@ -71,10 +71,15 @@ export interface GithubStatusResponse {
 
 export type GithubStatusInfo = GithubStatus;
 
+/** How many jobs the live list holds, and the Overview (the most the server sends). */
+export const JOBS_LIMIT = 200;
+export const HISTORY_LIMIT = 500;
+
 // ---- query keys, one place: actions invalidate these ----
 
 export const keys = {
   jobs: ["jobs"] as const,
+  jobHistory: ["job-history"] as const,
   job: (id: number) => ["jobs", id] as const,
   router: ["router"] as const,
   backends: ["backends"] as const,
@@ -87,7 +92,7 @@ export const keys = {
 
 export const tinyCi = {
   // ---- jobs ----
-  listJobs: () => apiClient.get<JobsResponse>("/jobs", { limit: 100 }),
+  listJobs: (limit: number) => apiClient.get<JobsResponse>("/jobs", { limit }),
   getJob: (id: number) => apiClient.get<JobDetailResponse>(`/jobs/${id}`),
 
   // ---- router ----
@@ -152,13 +157,22 @@ export const tinyCi = {
 // ---- hooks (poll intervals: jobs 2s, backends 5s, the rest 15s) ----
 
 export const useJobs = () =>
-  useQuery({ queryKey: keys.jobs, queryFn: tinyCi.listJobs, refetchInterval: 2000 });
+  useQuery({ queryKey: keys.jobs, queryFn: () => tinyCi.listJobs(JOBS_LIMIT), refetchInterval: 2000 });
 
-export const useJob = (id: number | null) =>
+/** The longer list behind the Overview's figures: slower, so it costs little. */
+export const useJobHistory = () =>
+  useQuery({
+    queryKey: keys.jobHistory,
+    queryFn: () => tinyCi.listJobs(HISTORY_LIMIT),
+    refetchInterval: 10_000,
+  });
+
+/** One job, kept fresh while `live`; the cached copy stays readable after. */
+export const useJob = (id: number | null, live = true) =>
   useQuery({
     queryKey: keys.job(id ?? 0),
     queryFn: () => tinyCi.getJob(id as number),
-    enabled: id !== null,
+    enabled: id !== null && live,
     refetchInterval: 2000,
   });
 

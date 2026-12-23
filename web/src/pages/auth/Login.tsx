@@ -13,11 +13,11 @@ import { useSetupStatus } from "./useSetupStatus";
 
 const loginSchema = z.object({ password: z.string().min(1, "Enter the admin password") });
 
-/** Where to go after signing in: the protected page that sent us here, else /jobs. */
+/** Where to go after signing in: the protected page that sent us here, else /overview. */
 function returnPath(state: unknown): string {
   const from = (state as { from?: { pathname?: unknown; search?: unknown } })?.from;
-  if (!from || typeof from.pathname !== "string" || !from.pathname.startsWith("/")) return "/jobs";
-  if (from.pathname.startsWith("//") || from.pathname === "/login") return "/jobs";
+  if (!from || typeof from.pathname !== "string" || !from.pathname.startsWith("/")) return "/overview";
+  if (from.pathname.startsWith("//") || from.pathname === "/login") return "/overview";
   return `${from.pathname}${typeof from.search === "string" ? from.search : ""}`;
 }
 

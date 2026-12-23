@@ -143,11 +143,7 @@ func cmdServe(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		server.Stop()
-	}()
-	return server.Serve(*listen)
+	return server.Serve(ctx, *listen)
 }
 
 func cmdAgent(args []string) error {

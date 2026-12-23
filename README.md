@@ -32,7 +32,7 @@ jobs:
 | Runner images: `linux-amd64` (exe.dev's exeuntu), native `linux-arm64` (Ubuntu 24.04) and multi-arch `linux`, rebuilt weekly on the latest `actions/runner`, checksum-verified, buildable on the Mac | ✅ ([docs/runner-images.md](docs/runner-images.md)) |
 | Cloud sessions: a Claude cloud session runs its own pull request's jobs on its own machine | ✅ code, ⏳ needs a real GitHub job ([docs/cloud-sessions.md](docs/cloud-sessions.md)) |
 | Fork PR policy, cache trust rule, public-repo placement (SEC-1) | ✅ |
-| Dashboard: Jobs / Router / Hosts / Profiles / Caches / Repositories | ✅ |
+| Dashboard: Overview / Jobs / Hosts / Router / Repositories / Profiles / Caches | ✅ |
 | Missed-webhook redelivery (GH-4), installation/repo resync | ✅ |
 | Per-profile warm-image builds from the dashboard, cache data plane (APFS clones / S3 archives) | 🚧 phase 3 (PRD milestones) |
 | Real GitHub → Mac mini (OrbStack) end-to-end | ✅ verified with real repositories |
