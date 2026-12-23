@@ -172,7 +172,7 @@ export function Repositories() {
             ),
           },
           {
-            header: "",
+            header: <span className="sr-only">Actions</span>,
             className: "w-16 text-right",
             cell: (r) => (
               <Button variant="ghost" size="sm" aria-label={`Edit ${r.fullName}`} onClick={() => setEditing(r.id)}>

@@ -60,7 +60,7 @@ export function Caches() {
           { header: "Last write", cell: (c) => <When at={c.lastWriteAt} /> },
           { header: "Last use", cell: (c) => <When at={c.lastUseAt} /> },
           {
-            header: "",
+            header: <span className="sr-only">Actions</span>,
             className: "w-24 text-right",
             cell: (c) => (
               <Button

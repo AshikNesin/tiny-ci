@@ -127,7 +127,7 @@ export function Router() {
                         ) : null}
                         <span
                           className="inline-flex h-7 items-center gap-1.5 rounded-lg border bg-background px-2.5 text-sm whitespace-nowrap"
-                          title={rb.slots ? `This rule may use ${rb.slots} of its ${backend?.slots ?? "?"} slots` : undefined}
+                          title={rb.slots ? `This rule's own limit is ${rb.slots}; the host has ${backend?.slots ?? "?"} slots` : undefined}
                         >
                           {backend?.kind === "agent" ? (
                             <Monitor className="size-3.5 text-muted-foreground" />
@@ -136,7 +136,7 @@ export function Router() {
                           )}
                           {backend?.name ?? `#${rb.backendId}`}
                           <span className="text-xs text-muted-foreground tabular-nums">
-                            {rb.slots || backend?.slots || "?"} slots
+                            {(backend && Math.min(rb.slots || backend.slots, backend.slots)) ?? "?"} slots
                           </span>
                         </span>
                       </Fragment>

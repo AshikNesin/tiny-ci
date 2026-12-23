@@ -45,6 +45,7 @@ export function outcome(job: Pick<Job, "state" | "conclusion">): Outcome {
   }
   switch (job.conclusion) {
     case "success":
+    case "neutral": // GitHub counts it as a pass, and so does the server (sessions.go)
       return "passed";
     case "cancelled":
       return "cancelled";

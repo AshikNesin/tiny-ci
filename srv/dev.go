@@ -284,7 +284,8 @@ func seedDemoHistory(db *sql.DB) error {
 		{"ashiknesin/playground", "default", "test", "success", "exe.dev sandbox", 55, 66, 5},
 		{"ashiknesin/playground", "default", "fork-pr", "success", "exe.dev sandbox", 70, 39, 5},
 	}
-	// The rest of the day, the same on every run: busy hours, quiet nights.
+	// The rest of the day, the same on every run: busy hours around a quiet
+	// stretch 10 to 16 hours ago.
 	rng := rand.New(rand.NewPCG(7, 11))
 	jobs := []string{"test", "lint", "build", "integration", "e2e", "docs"}
 	for hour := 1; hour < 24; hour++ {

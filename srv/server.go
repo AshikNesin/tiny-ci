@@ -141,7 +141,8 @@ func (s *Server) Serve(ctx context.Context, addr string) error {
 	grace, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(grace); err != nil {
-		return srv.Close()
+		_ = srv.Close()
+		return fmt.Errorf("stopped with requests still running: %w", err)
 	}
 	return nil
 }

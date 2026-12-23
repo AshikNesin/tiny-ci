@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { ArrowRight, CheckCircle2, Circle, Cloud, Moon, PartyPopper } from "lucide-react";
+import { ArrowRight, CheckCircle2, Circle, CircleAlert, Cloud, Moon, PartyPopper } from "lucide-react";
 import { Button } from "@groot/ui/button";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@groot/ui/card";
 import { ErrorState } from "@groot/ui/empty-state";
@@ -163,13 +163,15 @@ function JobLine({ job, end, note }: { job: Job; end: ReactNode; note: ReactNode
 
 /** What is waiting or running this second. */
 function Now() {
-  const { data, isLoading } = useJobs();
+  const { data, isLoading, isError } = useJobs();
   const live = (data?.jobs ?? []).filter(isLive);
   const shown = live.slice(0, 6);
   return (
     <ListCard title="Right now" to="/jobs?status=live" link={live.length > shown.length ? `All ${live.length}` : "All jobs"}>
       {isLoading ? (
         <Skeleton className="m-4 h-32 rounded-xl" />
+      ) : isError && !data ? (
+        <Quiet icon={CircleAlert}>Could not load the jobs. Trying again.</Quiet>
       ) : shown.length ? (
         <ul className="divide-y">
           {shown.map((job) => (
@@ -194,7 +196,7 @@ function Now() {
 
 /** How full each host is, cloud sessions included. */
 function Hosts() {
-  const { data, isLoading } = useBackends();
+  const { data, isLoading, isError } = useBackends();
   const { data: cloud } = useSessions();
   const hosts = data?.backends ?? [];
   const sessions = cloud?.sessions ?? [];
@@ -202,6 +204,8 @@ function Hosts() {
     <ListCard title="Hosts" to="/hosts" link="Manage">
       {isLoading ? (
         <Skeleton className="m-4 h-32 rounded-xl" />
+      ) : isError && !data ? (
+        <Quiet icon={CircleAlert}>Could not load the hosts. Trying again.</Quiet>
       ) : hosts.length || sessions.length ? (
         <ul className="divide-y">
           {hosts.map((h) => {

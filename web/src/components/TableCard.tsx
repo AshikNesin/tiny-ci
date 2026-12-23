@@ -27,13 +27,20 @@ export function TableCard<T>({
   onRetry,
   empty,
   onRowClick,
+  rowLabel,
   rowClassName,
 }: {
   columns: Column<T>[];
   rows: T[] | undefined;
   rowKey: (row: T) => string;
-  /** Makes each row a button: clicked, or Enter when focused. */
+  /** What a click anywhere on the row does, besides its own controls. */
   onRowClick?: (row: T) => void;
+  /**
+   * Names the row's action for the keyboard and screen readers, as a real
+   * button that shows as the row's focus. Leave out when the row already has
+   * a visible button doing the same.
+   */
+  rowLabel?: (row: T) => string;
   rowClassName?: (row: T) => string | undefined;
   isLoading?: boolean;
   error?: unknown;
@@ -74,19 +81,24 @@ export function TableCard<T>({
           {rows.map((row) => (
             <TableRow
               key={rowKey(row)}
-              className={cn(onRowClick && "cursor-pointer focus-visible:bg-muted/50 focus-visible:outline-none", rowClassName?.(row))}
-              tabIndex={onRowClick ? 0 : undefined}
+              className={cn(
+                onRowClick &&
+                  "cursor-pointer has-[[data-row-action]:focus-visible]:bg-muted/50 has-[[data-row-action]:focus-visible]:ring-1 has-[[data-row-action]:focus-visible]:ring-ring has-[[data-row-action]:focus-visible]:ring-inset",
+                rowClassName?.(row),
+              )}
               onClick={onRowClick && ((e) => {
                 // A click on a control inside the row is that control's, not the row's.
                 if ((e.target as HTMLElement).closest("button, a, input, [role=checkbox], [role=menuitem]")) return;
                 onRowClick(row);
               })}
-              onKeyDown={onRowClick && ((e) => {
-                if (e.key === "Enter" && e.target === e.currentTarget) onRowClick(row);
-              })}
             >
               {columns.map((c, i) => (
-                <TableCell key={i} className={c.className}>
+                <TableCell key={i} className={cn(i === 0 && "relative", c.className)}>
+                  {i === 0 && onRowClick && rowLabel ? (
+                    <button type="button" data-row-action className="sr-only" onClick={() => onRowClick(row)}>
+                      {rowLabel(row)}
+                    </button>
+                  ) : null}
                   {c.cell(row)}
                 </TableCell>
               ))}

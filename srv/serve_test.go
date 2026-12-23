@@ -12,6 +12,7 @@ import (
 // requests with no scheduler behind it.
 func TestServeStopsWithContext(t *testing.T) {
 	env := newTestEnv(t)
+	env.Stop() // Serve starts the scheduler itself
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

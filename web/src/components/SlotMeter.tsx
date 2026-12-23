@@ -7,7 +7,8 @@ export function SlotMeter({ used, total, muted }: { used: number; total: number;
     <div
       role="meter"
       aria-label="Slots in use"
-      aria-valuenow={used}
+      // Over the limit for a while when the slots were lowered under running jobs.
+      aria-valuenow={Math.min(used, total)}
       aria-valuemin={0}
       aria-valuemax={total}
       className="flex h-2 w-full gap-0.5"

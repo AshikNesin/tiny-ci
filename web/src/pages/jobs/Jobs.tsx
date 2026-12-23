@@ -62,6 +62,15 @@ export function Jobs() {
     },
     [rows, openId, setParam],
   );
+  /** Drops the search and filters; an open job stays open. */
+  const clear = () =>
+    setParams(
+      (p) => {
+        for (const name of ["q", "repo", "status"]) p.delete(name);
+        return p;
+      },
+      { replace: true },
+    );
   const filtered = q !== "" || repo !== "" || tab !== "all";
 
   return (
@@ -112,6 +121,7 @@ export function Jobs() {
           error={list.error}
           onRetry={() => void list.refetch()}
           onRowClick={(j) => setParam("job", j.id === openId ? "" : String(j.id))}
+          rowLabel={(j) => `Open ${j.jobName} in ${j.repo}`}
           rowClassName={(j) =>
             j.id === openId ? "bg-muted shadow-[inset_3px_0_0_var(--primary)] hover:bg-muted" : undefined
           }
@@ -122,7 +132,7 @@ export function Jobs() {
                   title: "No jobs match",
                   description: "None of the recent jobs fit this search.",
                   action: (
-                    <Button variant="outline" size="sm" onClick={() => setParams({}, { replace: true })}>
+                    <Button variant="outline" size="sm" onClick={clear}>
                       Clear search
                     </Button>
                   ),

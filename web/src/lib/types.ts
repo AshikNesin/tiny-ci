@@ -25,7 +25,10 @@ export type Conclusion =
   | "cancelled"
   | "timed_out"
   | "skipped"
-  | "startup_failure";
+  | "startup_failure"
+  | "neutral"
+  | "action_required"
+  | "stale";
 
 export type CacheMode = "read-write" | "read-only" | "none";
 

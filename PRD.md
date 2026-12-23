@@ -99,7 +99,7 @@ A label is `tiny-ci` or `tiny-ci-<profile>`. A profile is a named machine shape 
 | Page | What you do there |
 |---|---|
 | **Overview** | Jobs over time, pass rate, wait and run times, what is running now, how full each host is, recent failures. A checklist until the first job has run. |
-| **Jobs** | Live list with search and filters: repo, job, branch, profile, where it ran, wait time, run time, result. A side panel shows where one job's time went, its cache use and its timeline. A waiting job shows why it is waiting ("Mac mini full, overflow in 40 s"). Links to the run on GitHub. |
+| **Jobs** | Live list with search (repo, job, branch, profile, host) and filters for repository and result. Shows wait and run times. A side panel shows where one job's time went, its cache use and its timeline. A waiting job shows why it is waiting ("Mac mini full, overflow in 40 s"). Links to the run on GitHub. |
 | **Router** | Ordered rules mapping repositories and profiles to backends, with fallback and per-backend limits. |
 | **Backends** | Mac mini agents (online, slots in use, disk) and the exe.dev connection (running VMs, month-to-date spend, spend cap). |
 | **Profiles and images** | Machine shapes, base image version, runner version, last rebuild, "rebuild now". |

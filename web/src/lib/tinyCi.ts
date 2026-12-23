@@ -167,11 +167,12 @@ export const useJobHistory = () =>
     refetchInterval: 10_000,
   });
 
-export const useJob = (id: number | null) =>
+/** One job, kept fresh while `live`; the cached copy stays readable after. */
+export const useJob = (id: number | null, live = true) =>
   useQuery({
     queryKey: keys.job(id ?? 0),
     queryFn: () => tinyCi.getJob(id as number),
-    enabled: id !== null,
+    enabled: id !== null && live,
     refetchInterval: 2000,
   });
 

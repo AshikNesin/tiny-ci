@@ -34,7 +34,7 @@ export function JobSheet({
   useEffect(() => {
     if (jobId !== null) setShown(jobId);
   }, [jobId]);
-  const { data, isError, refetch } = useJob(shown);
+  const { data, isError, refetch } = useJob(shown, jobId !== null);
   const job = data?.job;
 
   useEffect(() => {

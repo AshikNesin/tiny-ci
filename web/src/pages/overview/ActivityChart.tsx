@@ -31,7 +31,8 @@ function bucketize(jobs: Job[], range: Range, now: number): Bucket[] {
   const { span, bucket } = RANGES[range];
   const offset = new Date(now).getTimezoneOffset() * 60_000;
   const last = Math.floor((now - offset) / bucket) * bucket + offset;
-  const n = span / bucket;
+  // One more than fits the span: the newest bucket is only partly over.
+  const n = span / bucket + 1;
   const buckets = Array.from({ length: n }, (_, i) => ({
     start: last - (n - 1 - i) * bucket,
     passed: 0,

@@ -91,7 +91,7 @@ export function Profiles() {
             ),
           },
           {
-            header: "",
+            header: <span className="sr-only">Actions</span>,
             className: "w-24",
             cell: (p) => (
               <div className="flex justify-end gap-0.5">
