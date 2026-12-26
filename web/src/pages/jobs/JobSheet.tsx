@@ -126,6 +126,7 @@ function Body({ job }: { job: JobDetail }) {
   const facts: [string, ReactNode, boolean?][] = [
     ["Host", job.backend ?? "None yet"],
     ["Asked for", `runs-on: ${job.labels.join(", ") || runsOn(job.profile)}`, true],
+    ...(job.runnerLabel ? [["Routed to", job.runnerLabel, true] as [string, ReactNode, boolean]] : []),
     ["Branch", job.headBranch || "—", true],
     ["Event", job.event ? job.event.replaceAll("_", " ") : "—"],
     ...(job.forkFullName ? [["Fork", job.forkFullName, true] as [string, ReactNode, boolean]] : []),

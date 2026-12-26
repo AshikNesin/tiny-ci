@@ -123,7 +123,7 @@ func (q *Queries) GetInstanceByJob(ctx context.Context, jobID *int64) (Instance,
 }
 
 const getJob = `-- name: GetJob :one
-SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha FROM jobs WHERE id = ?
+SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha, provider_id, runner_label FROM jobs WHERE id = ?
 `
 
 func (q *Queries) GetJob(ctx context.Context, id int64) (Job, error) {
@@ -163,12 +163,14 @@ func (q *Queries) GetJob(ctx context.Context, id int64) (Job, error) {
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.HeadSha,
+		&i.ProviderID,
+		&i.RunnerLabel,
 	)
 	return i, err
 }
 
 const getJobByGithubID = `-- name: GetJobByGithubID :one
-SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha FROM jobs WHERE github_job_id = ?
+SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha, provider_id, runner_label FROM jobs WHERE github_job_id = ?
 `
 
 func (q *Queries) GetJobByGithubID(ctx context.Context, githubJobID int64) (Job, error) {
@@ -208,6 +210,8 @@ func (q *Queries) GetJobByGithubID(ctx context.Context, githubJobID int64) (Job,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.HeadSha,
+		&i.ProviderID,
+		&i.RunnerLabel,
 	)
 	return i, err
 }
@@ -310,7 +314,7 @@ func (q *Queries) InsertJobEvent(ctx context.Context, arg InsertJobEventParams) 
 }
 
 const jobByGithubID = `-- name: JobByGithubID :many
-SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha FROM jobs WHERE github_job_id = ?
+SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha, provider_id, runner_label FROM jobs WHERE github_job_id = ?
 `
 
 func (q *Queries) JobByGithubID(ctx context.Context, githubJobID int64) ([]Job, error) {
@@ -356,6 +360,8 @@ func (q *Queries) JobByGithubID(ctx context.Context, githubJobID int64) ([]Job, 
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.HeadSha,
+			&i.ProviderID,
+			&i.RunnerLabel,
 		); err != nil {
 			return nil, err
 		}
@@ -469,7 +475,7 @@ func (q *Queries) ListJobEvents(ctx context.Context, jobID int64) ([]JobEvent, e
 }
 
 const listJobs = `-- name: ListJobs :many
-SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha FROM jobs ORDER BY id DESC LIMIT ?
+SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha, provider_id, runner_label FROM jobs ORDER BY id DESC LIMIT ?
 `
 
 func (q *Queries) ListJobs(ctx context.Context, limit int64) ([]Job, error) {
@@ -515,6 +521,8 @@ func (q *Queries) ListJobs(ctx context.Context, limit int64) ([]Job, error) {
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.HeadSha,
+			&i.ProviderID,
+			&i.RunnerLabel,
 		); err != nil {
 			return nil, err
 		}
@@ -530,7 +538,7 @@ func (q *Queries) ListJobs(ctx context.Context, limit int64) ([]Job, error) {
 }
 
 const listJobsBySHA = `-- name: ListJobsBySHA :many
-SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha FROM jobs WHERE repo_id = ? AND head_sha = ? ORDER BY id
+SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha, provider_id, runner_label FROM jobs WHERE repo_id = ? AND head_sha = ? ORDER BY id
 `
 
 type ListJobsBySHAParams struct {
@@ -581,6 +589,8 @@ func (q *Queries) ListJobsBySHA(ctx context.Context, arg ListJobsBySHAParams) ([
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.HeadSha,
+			&i.ProviderID,
+			&i.RunnerLabel,
 		); err != nil {
 			return nil, err
 		}
@@ -596,7 +606,7 @@ func (q *Queries) ListJobsBySHA(ctx context.Context, arg ListJobsBySHAParams) ([
 }
 
 const listJobsByState = `-- name: ListJobsByState :many
-SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha FROM jobs WHERE state IN (/*SLICE:states*/?) ORDER BY id
+SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha, provider_id, runner_label FROM jobs WHERE state IN (/*SLICE:states*/?) ORDER BY id
 `
 
 func (q *Queries) ListJobsByState(ctx context.Context, states []string) ([]Job, error) {
@@ -652,6 +662,8 @@ func (q *Queries) ListJobsByState(ctx context.Context, states []string) ([]Job, 
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.HeadSha,
+			&i.ProviderID,
+			&i.RunnerLabel,
 		); err != nil {
 			return nil, err
 		}
@@ -667,7 +679,7 @@ func (q *Queries) ListJobsByState(ctx context.Context, states []string) ([]Job, 
 }
 
 const listJobsInStates = `-- name: ListJobsInStates :many
-SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha FROM jobs WHERE state IN (/*SLICE:states*/?) ORDER BY id DESC LIMIT ?
+SELECT id, github_job_id, repo_id, full_name, run_id, run_attempt, job_name, html_url, labels, profile, state, note, backend_id, instance_id, runner_name, runner_id, conclusion, cache_mode, cache_hit, head_branch, event, fork_full_name, attempts, route_id, waiting_since, queued_at, started_at, finished_at, provisioned_at, cleaned_at, created_at, updated_at, head_sha, provider_id, runner_label FROM jobs WHERE state IN (/*SLICE:states*/?) ORDER BY id DESC LIMIT ?
 `
 
 type ListJobsInStatesParams struct {
@@ -729,6 +741,8 @@ func (q *Queries) ListJobsInStates(ctx context.Context, arg ListJobsInStatesPara
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.HeadSha,
+			&i.ProviderID,
+			&i.RunnerLabel,
 		); err != nil {
 			return nil, err
 		}

@@ -37,14 +37,17 @@ type testGithub struct {
 	deleted []int64          // runner ids deleted
 	runs    map[int64]runContext
 	callLog []string
+	runners *fakeRunnerHub
 }
 
 func newTestGithub(t *testing.T) *testGithub {
 	tg := &testGithub{
-		jitFor: map[string]int64{},
-		runs:   map[int64]runContext{},
+		jitFor:  map[string]int64{},
+		runs:    map[int64]runContext{},
+		runners: newFakeRunnerHub(),
 	}
 	mux := http.NewServeMux()
+	tg.runners.mount(mux)
 	mux.HandleFunc("POST /app/installations/{id}/access_tokens", func(w http.ResponseWriter, r *http.Request) {
 		tg.log("token")
 		writeTestJSON(w, map[string]any{"token": "test-inst-token", "expires_at": time.Now().Add(time.Hour)})
@@ -60,9 +63,22 @@ func newTestGithub(t *testing.T) *testGithub {
 		tg.jitFor[r.PathValue("owner")+"/"+r.PathValue("repo")+":"+body.Name] = id
 		tg.mu.Unlock()
 		tg.log("jit " + r.PathValue("repo") + " name=" + body.Name + " labels=" + fmt.Sprint(body.Labels))
+		encoded := "JIT-" + body.Name
+		if isRelayLabel(body.Labels) {
+			rid, jit, err := tg.runners.mint(body.Name, body.Labels)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			id = rid
+			encoded = jit
+			tg.mu.Lock()
+			tg.jitFor[r.PathValue("owner")+"/"+r.PathValue("repo")+":"+body.Name] = id
+			tg.mu.Unlock()
+		}
 		writeTestJSON(w, map[string]any{
 			"runner":             map[string]any{"id": id, "name": body.Name},
-			"encoded_jit_config": "JIT-" + body.Name,
+			"encoded_jit_config": encoded,
 			"expires_in":         3600,
 		})
 	})
@@ -102,6 +118,7 @@ func newTestGithub(t *testing.T) *testGithub {
 		writeTestJSON(w, []map[string]any{})
 	})
 	tg.Server = httptest.NewServer(mux)
+	tg.runners.setBase(tg.URL)
 	t.Cleanup(tg.Close)
 	return tg
 }
@@ -297,6 +314,7 @@ func (e *testEnv) seedRoute(repo, visibility, profile string, backendIDs []int64
 	if _, err := q.CreateRoute(context.Background(), dbgen.CreateRouteParams{
 		Position: int64(len(routes)), MatchRepo: repo, MatchVisibility: visibility,
 		MatchProfile: profile, BackendsJson: string(backendsJSON), OverflowWaitSeconds: int64(overflow),
+		Strategy: "ordered", ProvidersJson: "[]",
 	}); err != nil {
 		e.t.Fatal(err)
 	}

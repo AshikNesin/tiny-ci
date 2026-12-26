@@ -29,6 +29,7 @@ export function Router() {
   const { data, isLoading, isError, refetch } = useRouter();
   const routes = data?.routes ?? [];
   const backends = data?.backends ?? [];
+  const providers = data?.providers ?? [];
 
   const del = useAction((id: number) => tinyCi.deleteRoute(id), {
     confirm: (id) => {
@@ -61,7 +62,7 @@ export function Router() {
     <PageLayout
       title="Router"
       description="Which host runs which job. Rules are read from the top; within a rule, hosts are tried in order."
-      actions={<RouteDialog backends={backends} />}
+      actions={<RouteDialog backends={backends} providers={providers} />}
       maxWidth="6xl"
     >
       <Card className="overflow-hidden p-0">
@@ -83,7 +84,7 @@ export function Router() {
             icon={Route}
             title="No rules yet"
             description="Every queued job waits until a rule says where it may run. Start with the default: private repositories on your Mac, public ones on exe.dev."
-            action={<RouteDialog backends={backends} />}
+            action={<RouteDialog backends={backends} providers={providers} />}
           />
         ) : (
           <ol className="divide-y divide-border">
@@ -101,7 +102,7 @@ export function Router() {
                     {route.matchRepo || "Any repository"}
                   </span>
                   <Text variant="meta" className="block truncate">
-                    {[route.matchVisibility, route.matchProfile && `runs-on: ${runsOn(route.matchProfile)}`]
+                    {[route.matchVisibility, route.matchProfile && `runs-on: ${runsOn(route.matchProfile)}`, route.strategy === "round_robin" ? "round-robin" : "ordered"]
                       .filter(Boolean)
                       .join(" · ") || "every job"}
                   </Text>
@@ -168,6 +169,7 @@ export function Router() {
                   <RouteDialog
                     route={route}
                     backends={backends}
+                    providers={providers}
                     trigger={
                       <Button variant="ghost" size="icon-sm" aria-label="Edit rule" title="Edit">
                         <Pencil />

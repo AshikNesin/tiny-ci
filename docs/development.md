@@ -24,7 +24,10 @@ srv/               the control plane
   scheduler.go     job lifecycle, reaper, reconcile, backend health
   agent_hub.go     WebSocket endpoint for Mac agents
   agent_join.go    POST /api/agent/join (one-time code → token)
-  labels.go        runs-on labels: tiny-ci[-<profile>][-pr-<number>]
+  labels.go        runs-on labels: tiny-ci[-<profile>][-pr-<number>], tiny-ci-relay, tiny-ci-r-<id>
+  relay.go         zero-minute relay: runner protocol, pick, outputs.runner
+  providers.go     external drop-in GHA providers, presets, monthly usage
+  runner_protocol.go  JIT decode + Actions runner protocol client
   sessions.go      cloud sessions: keys, attach, matching, retirement
   secrets.go       aes:/plain: sealed secrets (TINY_CI_SECRET_KEY)
   spa.go           embedded UI serving

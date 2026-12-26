@@ -56,6 +56,8 @@ export interface Job {
   event: string;
   /** The fork a pull request came from; '' otherwise. */
   forkFullName: string;
+  /** The runs-on label the relay returned, or the one-time label this job asked for. */
+  runnerLabel: string;
 }
 
 export interface JobStats {
@@ -104,6 +106,8 @@ export interface Route {
   matchProfile: string;
   backends: RouteBackend[];
   overflowWaitSeconds: number;
+  strategy: "ordered" | "round_robin";
+  providers: number[];
 }
 
 /** The rule editor's backend picker (GET /router carries it). */
@@ -223,6 +227,38 @@ export interface RepoRow {
 
 // ---- github app ----
 
+export interface Provider {
+  id: number;
+  slug: string;
+  name: string;
+  enabled: boolean;
+  labels: Record<string, string>;
+  monthlyMinuteCap: number;
+  monthlyStartCap: number;
+  dailyStartCap: number;
+  concurrencyLimit: number;
+  priority: number;
+  weight: number;
+  usageMinutes: number;
+  usageStarts: number;
+  usageDayStarts: number;
+  preset: boolean;
+  inUse: number;
+}
+
+export interface ProviderInput {
+  name: string;
+  slug?: string;
+  enabled?: boolean;
+  labels: Record<string, string>;
+  monthlyMinuteCap?: number;
+  monthlyStartCap?: number;
+  dailyStartCap?: number;
+  concurrencyLimit?: number;
+  priority?: number;
+  weight?: number;
+}
+
 export interface GithubStatus {
   connected: boolean;
   appId: number | null;
@@ -243,6 +279,8 @@ export interface RouteInput {
   matchProfile: string;
   backends: RouteBackend[];
   overflowWaitSeconds: number;
+  strategy?: "ordered" | "round_robin";
+  providers?: number[];
 }
 
 export interface BackendInput {

@@ -3,10 +3,12 @@
 **Your own GitHub Actions runners, one fresh machine per job.**
 
 tiny-ci is a single Go app. It receives GitHub Actions jobs through a
-GitHub App, decides where each one runs (your Mac mini or an [exe.dev](https://exe.dev)
-sandbox), starts a brand-new VM for it, and deletes that VM when the job
-ends. `runs-on: tiny-ci` is the whole integration. The design document is
-[PRD.md](PRD.md).
+GitHub App, decides where each one runs (your Mac mini, an [exe.dev](https://exe.dev)
+sandbox, or an external drop-in `runs-on` provider), starts a brand-new VM
+for jobs on your own hosts, and deletes that VM when the job ends.
+`runs-on: tiny-ci` is the whole integration for jobs that stay on your
+hosts. Relay jobs can also send work to hosted providers. The design
+document is [PRD.md](PRD.md).
 
 ```
 jobs:
@@ -26,6 +28,7 @@ jobs:
 | Repo-level JIT runners, one-job credentials, runner record cleanup | ✅ |
 | Job state machine with SQLite persistence, restart recovery | ✅ |
 | Router: ordered rules, overflow wait, per-rule slots, arch, spend caps | ✅ |
+| Relay job + external GHA providers, round-robin, monthly caps | ✅ |
 | exe.dev backend client (create/start/destroy/list by tag) | ✅ code, ⏳ needs the spike |
 | Mac agent: outbound WebSocket, per-job VMs, join codes, launchd | ✅ protocol, ✅ OrbStack (running real jobs on a Mac mini), ⏳ `container` CLI needs macOS 26 |
 | Mac image handling: pull before start, daily refresh, native arm64 image for `either` profiles (Rosetta only for `amd64` ones), exit reasons in job notes | ✅ |
@@ -104,6 +107,7 @@ temp dir unless you pass `-db`.
 | [docs/cloud-sessions.md](docs/cloud-sessions.md) | Running a pull request's jobs on the machine of the coding agent that opened it: setup, the workflow line, who can run code there, limits |
 | [docs/runner-images.md](docs/runner-images.md) | The amd64, arm64 and multi-arch runner images, arch selection on the Mac, image pulls, the weekly `actions/runner` rebuild, building and pushing from the Mac |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Runbook: "runner exited before taking the job", "provision failed", unhealthy hosts, stuck queued runs, blocked image builds |
+| [docs/relay.md](docs/relay.md) | Relay jobs, external `runs-on` providers, round-robin and monthly caps |
 | [docs/development.md](docs/development.md) | Code layout, the wire contract, demo mode |
 
 ## Development

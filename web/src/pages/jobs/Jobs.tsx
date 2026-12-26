@@ -189,6 +189,11 @@ const COLUMNS: { header: string; className?: string; cell: (j: Job) => React.Rea
     cell: (j) => (
       <>
         <span className="block truncate">{j.backend ?? <Text variant="meta">—</Text>}</span>
+        {j.runnerLabel ? (
+          <Text variant="code" tone="muted" className="block truncate" title={j.runnerLabel}>
+            {j.runnerLabel}
+          </Text>
+        ) : null}
         {/* Why it waits: "Mac mini full, overflow in 40s". Finished jobs keep theirs for the side panel. */}
         <Text variant="meta" className="block truncate" title={isLive(j) ? j.note : undefined}>
           {(isLive(j) && j.note) || j.profile || "default"}

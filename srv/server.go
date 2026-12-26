@@ -107,6 +107,9 @@ func (s *Server) setUpDatabase(dbPath string) error {
 	if err := db.RunMigrations(wdb); err != nil {
 		return fmt.Errorf("failed to run migrations: %w", err)
 	}
+	if err := s.seedProviderPresets(); err != nil {
+		return fmt.Errorf("seed providers: %w", err)
+	}
 	return nil
 }
 

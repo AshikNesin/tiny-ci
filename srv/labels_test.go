@@ -23,6 +23,8 @@ func TestRunnerLabels(t *testing.T) {
 		{`["tiny-ci-pr-"]`, "pr-", "tiny-ci-pr-", false},
 		{`["tiny-ci-pr-0"]`, "pr-0", "tiny-ci-pr-0", false},
 		{`["ubuntu-latest","tiny-city"]`, "", "", false},
+		{`["tiny-ci-relay"]`, "relay", "tiny-ci-relay", false},
+		{`["tiny-ci-r-1001"]`, "routed", "tiny-ci-r-1001", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.labels, func(t *testing.T) {
@@ -39,7 +41,7 @@ func TestRunnerLabels(t *testing.T) {
 			}
 		})
 	}
-	for name, want := range map[string]bool{"large": true, "pr": true, "pr-7": false, "large-pr-7": false, "expr-7": true} {
+	for name, want := range map[string]bool{"large": true, "pr": true, "pr-7": false, "large-pr-7": false, "expr-7": true, "relay": false, "r-12": false} {
 		if validProfileName(name) != want {
 			t.Errorf("validProfileName(%q) = %v", name, !want)
 		}

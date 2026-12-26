@@ -41,6 +41,7 @@ import { formatCents, fromNow } from "@/lib/format";
 import type { AgentInfo, Backend } from "@/lib/types";
 import { AddBackendDialog, JoinCommand } from "./AddBackendDialog";
 import { CloudSessions } from "./CloudSessions";
+import { Providers } from "./Providers";
 
 const HEALTH_BADGE = {
   ok: { status: "success", label: "healthy" },
@@ -62,7 +63,7 @@ export function Backends() {
   return (
     <PageLayout
       title="Hosts"
-      description="The machines that run your jobs: exe.dev, your Macs, and cloud sessions attached for their own pull request."
+      description="The machines that run your jobs: exe.dev, your Macs, external GitHub Actions providers, and cloud sessions attached for their own pull request."
       actions={<AddBackendDialog />}
       maxWidth="6xl"
     >
@@ -100,6 +101,7 @@ export function Backends() {
           ))}
         </div>
       )}
+      <Providers />
       <CloudSessions />
     </PageLayout>
   );

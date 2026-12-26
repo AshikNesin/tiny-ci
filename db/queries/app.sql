@@ -256,8 +256,8 @@ DELETE FROM join_codes WHERE expires_at <= ?;
 -- routes (ordered; first match wins)
 
 -- name: CreateRoute :execresult
-INSERT INTO routes (position, match_repo, match_visibility, match_profile, backends_json, overflow_wait_seconds)
-VALUES (?, ?, ?, ?, ?, ?);
+INSERT INTO routes (position, match_repo, match_visibility, match_profile, backends_json, overflow_wait_seconds, strategy, providers_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: ListRoutes :many
 SELECT * FROM routes ORDER BY position;
@@ -268,7 +268,8 @@ SELECT * FROM routes WHERE id = ?;
 -- name: UpdateRoute :exec
 UPDATE routes SET
     match_repo = ?, match_visibility = ?, match_profile = ?,
-    backends_json = ?, overflow_wait_seconds = ?
+    backends_json = ?, overflow_wait_seconds = ?,
+    strategy = ?, providers_json = ?
 WHERE id = ?;
 
 -- name: SetRoutePosition :exec

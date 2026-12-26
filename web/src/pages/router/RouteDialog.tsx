@@ -24,8 +24,9 @@ import {
 import { Text, monoClass } from "@groot/ui/typography";
 import { useAction } from "@groot/shell/lib/feedback";
 import { keys, tinyCi } from "@/lib/tinyCi";
-import type { RouterBackend } from "@/lib/types";
+import type { Provider, RouterBackend } from "@/lib/types";
 import type { Route, RouteInput } from "@/lib/types";
+import { Switch } from "@/components/switch";
 
 const schema = z.object({
   matchRepo: z.string().trim(),
@@ -36,6 +37,7 @@ const schema = z.object({
     .int("Whole seconds")
     .min(0, "Cannot be negative")
     .max(3600, "At most one hour"),
+  strategy: z.enum(["ordered", "round_robin"]),
 });
 
 type FormValues = z.infer<typeof schema>;
@@ -49,13 +51,39 @@ interface BackendRow extends RouterBackend {
   missing?: boolean;
 }
 
-const toInput = (values: FormValues, rows: BackendRow[]): RouteInput => ({
+const toInput = (values: FormValues, rows: BackendRow[], providers: number[]): RouteInput => ({
   matchRepo: values.matchRepo,
   matchVisibility: values.matchVisibility === "any" ? "" : values.matchVisibility,
   matchProfile: values.matchProfile,
   backends: rows.map((row) => ({ backendId: row.id, slots: row.slots })),
   overflowWaitSeconds: values.overflowWaitSeconds,
+  strategy: values.strategy,
+  providers,
 });
+
+function StrategySelect() {
+  const { control } = useFormContext<FormValues>();
+  return (
+    <Controller
+      control={control}
+      name="strategy"
+      render={({ field }) => (
+        <div className="space-y-2">
+          <Label htmlFor="route-strategy">Strategy</Label>
+          <Select value={field.value} onValueChange={field.onChange}>
+            <SelectTrigger id="route-strategy" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="ordered">Ordered failover</SelectItem>
+              <SelectItem value="round_robin">Round-robin</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+    />
+  );
+}
 
 /** Radix Select bound to the form the release-hub way (Controller, not FormField). */
 function VisibilitySelect() {
@@ -87,15 +115,18 @@ function VisibilitySelect() {
 export function RouteDialog({
   route,
   backends,
+  providers = [],
   trigger,
 }: {
   route?: Route;
   backends: RouterBackend[];
+  providers?: Provider[];
   trigger?: ReactElement;
 }) {
   const editing = route !== undefined;
   const [open, setOpen] = useState(false);
   const [rows, setRows] = useState<BackendRow[]>([]);
+  const [picked, setPicked] = useState<number[]>([]);
 
   const defaultValues: FormValues = {
     matchRepo: route?.matchRepo ?? "",
@@ -103,6 +134,7 @@ export function RouteDialog({
     matchVisibility: (route?.matchVisibility || "any") as FormValues["matchVisibility"],
     matchProfile: route?.matchProfile ?? "",
     overflowWaitSeconds: route?.overflowWaitSeconds ?? 60,
+    strategy: route?.strategy ?? "ordered",
   };
 
   const save = useAction(
@@ -131,8 +163,10 @@ export function RouteDialog({
       // first backend so it can be saved straight away.
       if (!route) {
         setRows(backends.length ? [{ ...backends[0], slots: 0 }] : []);
+        setPicked([]);
         return;
       }
+      setPicked(route.providers ?? []);
       setRows(
         route.backends.map((rb) => {
           const backend = backends.find((b) => b.id === rb.backendId);
@@ -177,8 +211,8 @@ export function RouteDialog({
           schema={formSchema}
           defaultValues={defaultValues}
           onSubmit={async (values) => {
-            if (!rows.length) return;
-            await save.run(toInput(values, rows));
+            if (!rows.length && !picked.length) return;
+            await save.run(toInput(values, rows, picked));
           }}
           className="space-y-4"
         >
@@ -201,6 +235,7 @@ export function RouteDialog({
             </FormField>
           </div>
           <VisibilitySelect />
+          <StrategySelect />
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -287,6 +322,33 @@ export function RouteDialog({
             )}
           </div>
 
+          {providers.length ? (
+            <div className="space-y-2">
+              <Label>Providers for relay jobs</Label>
+              <Text variant="meta" className="block">
+                Leave every switch off to let a relay use any enabled provider. Direct
+                runs-on: tiny-ci jobs still use hosts only.
+              </Text>
+              <ul className="divide-y rounded-xl border">
+                {providers.map((p) => (
+                  <li key={p.id} className="flex items-center justify-between gap-3 px-3 py-2">
+                    <span className="text-sm">
+                      {p.name}
+                      {!p.enabled ? <span className="text-muted-foreground"> · off</span> : null}
+                    </span>
+                    <Switch
+                      checked={picked.includes(p.id)}
+                      onCheckedChange={(on) =>
+                        setPicked((ids) => (on ? [...ids, p.id] : ids.filter((id) => id !== p.id)))
+                      }
+                      aria-label={`${p.name} in this rule`}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
           <FormField
             name="overflowWaitSeconds"
             label="Overflow wait (seconds)"
@@ -300,7 +362,7 @@ export function RouteDialog({
             type="submit"
             size="lg"
             className="w-full"
-            disabled={save.isPending || !rows.length}
+            disabled={save.isPending || (!rows.length && !picked.length)}
           >
             {save.isPending ? <Loader2 className="animate-spin" /> : editing ? undefined : <Plus />}
             {save.isPending ? "Saving…" : editing ? "Save rule" : "Add rule"}

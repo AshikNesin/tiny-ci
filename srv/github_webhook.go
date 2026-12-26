@@ -138,6 +138,14 @@ func verifyWebhookSignature(body []byte, header, secret string) bool {
 	return hmac.Equal(given, mac.Sum(nil))
 }
 
+func (s *Server) providerJob(ctx context.Context, labels []string) bool {
+	rows, err := dbgen.New(s.DB).ListProviders(ctx)
+	if err != nil {
+		return false
+	}
+	return providerByLabel(rows, labels) != nil
+}
+
 // handleWorkflowJob: queued → scheduler.jobQueued; in_progress →
 // jobInProgress; completed → jobCompleted (PRD §4). An error means nothing
 // was written: the caller answers 500 so GitHub delivers it again.
@@ -148,8 +156,10 @@ func (s *Server) handleWorkflowJob(w http.ResponseWriter, r *http.Request, body 
 		return nil
 	}
 	if _, ours := profileFromLabels(ev.WorkflowJob.Labels); !ours {
-		w.WriteHeader(http.StatusOK) // not a tiny-ci job: ignore
-		return nil
+		if !s.providerJob(r.Context(), ev.WorkflowJob.Labels) {
+			w.WriteHeader(http.StatusOK) // not a tiny-ci job: ignore
+			return nil
+		}
 	}
 	switch ev.Action {
 	case "queued":

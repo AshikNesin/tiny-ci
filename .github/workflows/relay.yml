@@ -1,0 +1,44 @@
+# tiny-ci relay: asks this tiny-ci control plane where the next job should run.
+#
+# jobs:
+#   relay:
+#     uses: ./.github/workflows/relay.yml
+#     # or, from another repo, pin this file from the tiny-ci repository
+#   test:
+#     needs: relay
+#     runs-on: ${{ needs.relay.outputs.runner }}
+#
+# The relay job asks for runs-on: tiny-ci-relay. tiny-ci answers it as a
+# one-job runner, runs no steps, and bills no minutes. Extra labels name
+# the OS and arch the downstream job needs (linux, x64, arm64, macos,
+# windows). If nothing fits, the relay fails with the reason.
+name: tiny-ci relay
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        description: linux, macos or windows
+        type: string
+        default: linux
+      arch:
+        description: x64 or arm64; empty means either on local hosts
+        type: string
+        default: ""
+    outputs:
+      runner:
+        description: The label to put in the next job's runs-on
+        value: ${{ jobs.relay.outputs.runner }}
+
+jobs:
+  relay:
+    name: tiny-ci relay
+    runs-on: tiny-ci-relay
+    permissions: {}
+    outputs:
+      runner: ${{ steps.route.outputs.runner }}
+    steps:
+      - id: route
+        run: |
+          echo "::error title=tiny-ci didn't answer this relay::A runner other than tiny-ci took this relay job, so there is no runner to report. Remove the tiny-ci-relay label from your own runners."
+          exit 1

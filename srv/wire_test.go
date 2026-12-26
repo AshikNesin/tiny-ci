@@ -29,10 +29,11 @@ var wireTwins = map[string]any{
 	"CacheRow":      cacheRow{},
 	"RepoRow":       repoRow{},
 	"GithubStatus":  githubStatusRow{},
+	"Provider":      providerRow{},
 }
 
 // Request bodies the UI sends; the handlers decode them (not checked here).
-var wireInputs = []string{"RouteInput", "BackendInput", "ProfileInput", "RepoInput", "SessionKeyInput"}
+var wireInputs = []string{"RouteInput", "BackendInput", "ProfileInput", "RepoInput", "SessionKeyInput", "ProviderInput"}
 
 // tsInterfaces reads `export interface X [extends Y] { field: ... }` blocks
 // (top-level fields only) from types.ts, with inherited fields resolved.

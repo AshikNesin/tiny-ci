@@ -163,7 +163,7 @@ func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) error {
 
 	profile, ok := profileFromLabels(ev.WorkflowJob.Labels)
 	if !ok {
-		return nil // not ours (the webhook handler filtered already)
+		profile = "hosted"
 	}
 	labels, _ := json.Marshal(ev.WorkflowJob.Labels)
 	now := time.Now()
@@ -185,6 +185,15 @@ func (sc *scheduler) jobQueued(ctx context.Context, ev workflowJobEvent) error {
 	}
 	// The placement pass fetches the run context (event / fork / branch):
 	// the trust decisions need it, and nothing a job reports does (PRD §7).
+	if job, err := q.GetJobByGithubID(ctx, ev.WorkflowJob.ID); err == nil {
+		if isRoutedJob(job) {
+			if id, _ := routedRelayID(ev.WorkflowJob.Labels); id != 0 {
+				_ = q.SetJobRunnerLabel(ctx, dbgen.SetJobRunnerLabelParams{RunnerLabel: routedLabel(id), ID: job.ID})
+			}
+		} else if profile == "hosted" {
+			sc.noteProviderJob(ctx, job, ev.WorkflowJob.Labels)
+		}
+	}
 	sc.wakeNow()
 	return nil
 }
@@ -451,11 +460,17 @@ func (sc *scheduler) jobInProgress(githubJobID int64, runnerName string, runnerI
 	}
 	switch job.State {
 	case "queued", "waiting":
-		// A runner tiny-ci did not create took the job (an unrelated
-		// self-hosted runner). Our VM, if any, idles out via the reaper.
+		note := "picked up by a runner tiny-ci did not create"
+		event := "unknown runner " + runnerName
+		if job.ProviderID != nil {
+			if p, err := q.GetProvider(ctx, *job.ProviderID); err == nil {
+				note = "picked up by " + p.Name
+				event = p.Name + " · " + runnerName
+			}
+		}
 		sc.move(ctx, job.ID, jobMove{
-			From: job.State, To: "running", Note: "picked up by a runner tiny-ci did not create",
-			Event: "unknown runner " + runnerName, Set: setRunner,
+			From: job.State, To: "running", Note: note,
+			Event: event, Set: setRunner,
 		})
 	case "provisioning", "runner_online", "running":
 		if job.State != "running" &&
@@ -465,6 +480,9 @@ func (sc *scheduler) jobInProgress(githubJobID int64, runnerName string, runnerI
 		sc.markRunning(job, runnerName)
 	default:
 		return
+	}
+	if job.ProviderID != nil {
+		sc.trackProviderStart(job)
 	}
 	sc.wakeNow()
 }
@@ -669,6 +687,11 @@ func (sc *scheduler) jobCompleted(githubJobID int64, conclusion string) {
 	}}) {
 		return // another path moved it first; that path tears down
 	}
+	if job.ProviderID != nil {
+		if cur, err := q.GetJob(ctx, job.ID); err == nil {
+			sc.trackProviderFinish(cur)
+		}
+	}
 	go sc.teardown(job.ID, "job completed")
 }
 
@@ -780,6 +803,31 @@ func (sc *scheduler) place() {
 		if busy {
 			continue
 		}
+		if isRelayJob(job) {
+			if job.Event == "" {
+				sc.mu.Lock()
+				r := sc.retry[job.ID]
+				if r == nil {
+					r = &jobRetry{}
+					sc.retry[job.ID] = r
+				}
+				fetch := !r.RunCtxFetching && pass.now.Sub(r.RunCtxLastTry) >= runCtxBackoff(r.RunCtxTries)
+				if fetch {
+					r.RunCtxFetching, r.RunCtxLastTry = true, pass.now
+				}
+				sc.mu.Unlock()
+				if fetch {
+					go sc.fetchRunContext(job)
+				}
+				sc.setJobNote(ctx, q, job, "queued", "waiting for workflow run details")
+				continue
+			}
+			sc.mu.Lock()
+			sc.provisioning[job.ID] = true
+			sc.mu.Unlock()
+			go sc.answerRelay(job)
+			continue
+		}
 		a := pass.decide(job, rt)
 		switch a.Kind {
 		case actFetchRunCtx:
@@ -808,6 +856,12 @@ func (sc *scheduler) place() {
 				continue // completed or cancelled since the pass read it: no VM
 			}
 			pass.reserve(job, a.BackendID, a.RuleID)
+			if a.RuleID != 0 {
+				if rule := ruleByID(pass.routes, a.RuleID); rule != nil && rule.Strategy == "round_robin" {
+					sc.setRRCursor(ctx, "direct", pass.cursor+1)
+					pass.cursor++
+				}
+			}
 			profile, repo := pass.profiles[job.Profile], pass.repos[job.RepoID]
 			sc.mu.Lock()
 			sc.provisioning[job.ID] = true // claimed before the goroutine runs
@@ -868,6 +922,15 @@ func (sc *scheduler) setJobNote(ctx context.Context, q *dbgen.Queries, job dbgen
 	sc.move(ctx, job.ID, m)
 }
 
+func ruleByID(rules []routeRule, id int64) *routeRule {
+	for i := range rules {
+		if rules[i].ID == id {
+			return &rules[i]
+		}
+	}
+	return nil
+}
+
 // loadRoutes reads the ordered rules.
 func (sc *scheduler) loadRoutes(ctx context.Context) []routeRule {
 	rows, err := dbgen.New(sc.s.DB).ListRoutes(ctx)
@@ -880,6 +943,7 @@ func (sc *scheduler) loadRoutes(ctx context.Context) []routeRule {
 			ID: r.ID, Position: int(r.Position), MatchRepo: r.MatchRepo, MatchVisibility: r.MatchVisibility,
 			MatchProfile: r.MatchProfile, Backends: parseRouteBackends(r.BackendsJson),
 			OverflowWaitSeconds: int(r.OverflowWaitSeconds),
+			Strategy:            r.Strategy, Providers: parseProviderIDs(r.ProvidersJson),
 		})
 	}
 	return out

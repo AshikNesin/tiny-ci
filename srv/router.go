@@ -30,6 +30,10 @@ type routeRule struct {
 	// OverflowWaitSeconds is how long a job waits for a busy preferred
 	// backend before trying the next (PRD §5). Zero = overflow immediately.
 	OverflowWaitSeconds int
+	// Strategy is "ordered" (default) or "round_robin".
+	Strategy string
+	// Providers this rule may send relay jobs to; empty = every enabled provider.
+	Providers []int64
 }
 
 type routeBackend struct {
@@ -113,6 +117,7 @@ type routeInput struct {
 	RuleUsage    map[int64]map[int64]int
 	Now          time.Time
 	WaitingSince time.Time // when the job first became waiting (zero = now)
+	Cursor       int       // round-robin cursor (ignored for ordered rules)
 }
 
 // route picks where a job runs. Rules are in order; the first rule whose
@@ -131,6 +136,10 @@ func route(in routeInput) routeDecision {
 		waitingSince = in.Now
 	}
 	overflowAt := waitingSince.Add(time.Duration(rule.OverflowWaitSeconds) * time.Second)
+
+	if rule.Strategy == "round_robin" {
+		return routeRoundRobin(in, rule)
+	}
 
 	var firstBusy *routeBackend
 	var firstBusyName string
@@ -166,6 +175,30 @@ func route(in routeInput) routeDecision {
 	// Every eligible backend is busy or capped (and the overflow wait, if
 	// any, has elapsed): hold with a reason naming why.
 	return routeDecision{Wait: true, Reason: blockedRuleReason(rule, in.Job, in.Backends)}
+}
+
+// routeRoundRobin picks the next eligible host with a free slot, starting
+// at Cursor (the caller persists the advance). Busy hosts are skipped
+// rather than waited on: the next job tries the following host.
+func routeRoundRobin(in routeInput, rule *routeRule) routeDecision {
+	var eligibleIDs []int64
+	for _, rb := range rule.Backends {
+		b, ok := in.Backends[rb.BackendID]
+		if !ok || !eligible(in.Job, b) {
+			continue
+		}
+		if freeForRule(rule, rb, b, in.RuleUsage) > 0 {
+			eligibleIDs = append(eligibleIDs, b.ID)
+		}
+	}
+	if len(eligibleIDs) == 0 {
+		return routeDecision{Wait: true, Reason: blockedRuleReason(rule, in.Job, in.Backends)}
+	}
+	i := in.Cursor % len(eligibleIDs)
+	if i < 0 {
+		i = 0
+	}
+	return routeDecision{Chosen: true, BackendID: eligibleIDs[i], RuleID: rule.ID}
 }
 
 // freeForRule: the slots usable through this rule — the backend's free
