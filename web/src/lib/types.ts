@@ -114,7 +114,7 @@ export interface Route {
 export interface RouterBackend {
   id: number;
   name: string;
-  kind: "exedev" | "agent";
+  kind: "exedev" | "sshgift" | "agent";
   arch: "arm64" | "amd64" | "either";
   slots: number;
 }
@@ -134,7 +134,7 @@ export interface AgentInfo {
 
 export interface Backend {
   id: number;
-  kind: "exedev" | "agent";
+  kind: "exedev" | "sshgift" | "agent";
   name: string;
   enabled: boolean;
   slots: number;
@@ -212,6 +212,8 @@ export interface RepoRow {
   visibility: "public" | "private";
   forkPolicy: ForkPolicy;
   allowHost: boolean;
+  /** Explicit opt-in for third-party ephemeral ssh.gift runners (public, secret-free repos only). */
+  allowSshgift: boolean;
   /** Pull request jobs may run in the cloud session that opened them. */
   allowSessions: boolean;
   cacheWriteBranches: string[];
@@ -285,7 +287,7 @@ export interface RouteInput {
 
 export interface BackendInput {
   name: string;
-  kind: "exedev" | "agent";
+  kind: "exedev" | "sshgift" | "agent";
   slots?: number;
   arch?: "arm64" | "amd64" | "either";
   spendCapCents?: number;
@@ -311,6 +313,7 @@ export interface ProfileInput {
 export interface RepoInput {
   forkPolicy?: ForkPolicy;
   allowHost?: boolean;
+  allowSshgift?: boolean;
   allowSessions?: boolean;
   cacheWriteBranches?: string[];
   allowedProfiles?: string[];

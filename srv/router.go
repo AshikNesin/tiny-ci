@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ashiknesin/tiny-ci/backend/sshgift"
 )
 
 // routeRule is one ordered rule: the first match wins.
@@ -45,7 +47,7 @@ type routeBackend struct {
 type backendSnapshot struct {
 	ID      int64
 	Name    string
-	Kind    string // "exedev" | "agent" | "session"
+	Kind    string // "exedev" | "sshgift" | "agent" | "session"
 	Arch    string // "arm64" | "amd64" | "either"
 	Enabled bool
 	// Unhealthy: an agent not seen recently, or a backend that failed to
@@ -67,8 +69,17 @@ type jobForRoute struct {
 	Visibility   string // "public" | "private"
 	Profile      string
 	ProfileArch  string // "arm64" | "amd64" | "either"
+	// ProfileMaxMinutes is the effective job ceiling in minutes (from the
+	// profile and sandboxed-fork cap). ssh.gift backends require <= 10m so
+	// jobs always finish before ssh.gift's hard 15-minute VM lifetime.
+	ProfileMaxMinutes int
+	// Event is the GitHub workflow event (push, pull_request, release, …).
+	Event string
 	// RepoAllowedOnHost: the repo's explicit per-repo switch (SEC-1).
 	RepoAllowedOnHost bool
+	// RepoAllowedOnSSHGift: explicit per-repo opt-in for third-party
+	// ephemeral ssh.gift runners (public, secret-free repos only).
+	RepoAllowedOnSSHGift bool
 	// SandboxedFork: a fork PR in a repo whose fork policy is "sandbox"
 	// (PRD §7): it runs on exe.dev only, whatever the repo's host switch.
 	SandboxedFork bool
@@ -78,6 +89,40 @@ type jobForRoute struct {
 	// job could take a host runner started for any job of this repo: none
 	// of its jobs may use a host (trust.go forkLocked).
 	ForkLocked bool
+}
+
+// sshgiftBlockedEvent: workflow events that run in a privileged base-repo
+// context with repository secrets or release/deploy credentials (or empty,
+// meaning the event has not been verified yet — fail closed).
+func sshgiftBlockedEvent(event string) bool {
+	switch strings.ToLower(strings.TrimSpace(event)) {
+	case "", "pull_request_target", "release", "deployment", "deployment_status":
+		return true
+	default:
+		return false
+	}
+}
+
+// sshgiftBlockReason returns "" when a job satisfies all non-negotiable
+// security and timeout invariants for an ssh.gift backend, or explains why
+// it is blocked.
+func sshgiftBlockReason(job jobForRoute, backendName string) string {
+	if job.Visibility != "public" {
+		return backendName + " only accepts public repositories (private code and credentials never leave your hosts)"
+	}
+	if !job.RepoAllowedOnSSHGift {
+		return backendName + " requires explicit per-repo opt-in (enable on Repositories only for secret-free repos)"
+	}
+	if sshgiftBlockedEvent(job.Event) {
+		if strings.TrimSpace(job.Event) == "" {
+			return backendName + " requires a verified workflow event"
+		}
+		return fmt.Sprintf("%s refuses %s events (may carry repository secrets)", backendName, job.Event)
+	}
+	if job.ProfileMaxMinutes <= 0 || job.ProfileMaxMinutes > sshgift.DefaultMaxJobMinutes {
+		return fmt.Sprintf("%s only accepts jobs with a <=%dm ceiling (ssh.gift VMs expire at 15m)", backendName, sshgift.DefaultMaxJobMinutes)
+	}
+	return ""
 }
 
 // hostAllowed: may this job run on an agent (host) backend? Private repos
@@ -244,15 +289,16 @@ func repoMatches(match, fullName string) bool {
 }
 
 // eligible: enabled, healthy, architecture-compatible, and allowed for
-// this job's trust level (see jobForRoute.hostAllowed). A cloud session is
-// never a rule's to give away (sessions.go).
+// this job's trust level (see jobForRoute.hostAllowed and sshgiftBlockReason).
+// A cloud session is never a rule's to give away (sessions.go).
 func eligible(job jobForRoute, b backendSnapshot) bool {
-	return b.Kind != kindSession &&
-		b.Enabled &&
-		!b.Unhealthy &&
-		b.SpendOK &&
-		archOK(job.ProfileArch, b.Arch) &&
-		(b.PublicOK || job.hostAllowed())
+	if b.Kind == kindSession || !b.Enabled || b.Unhealthy || !b.SpendOK || !archOK(job.ProfileArch, b.Arch) {
+		return false
+	}
+	if b.Kind == "sshgift" {
+		return sshgiftBlockReason(job, b.Name) == ""
+	}
+	return b.PublicOK || job.hostAllowed()
 }
 
 // archOK: a profile of "either" runs anywhere; a backend of "either"
@@ -271,6 +317,8 @@ func blockedRuleReason(rule *routeRule, job jobForRoute, backends map[int64]back
 			continue
 		}
 		switch {
+		case b.Kind == "sshgift" && sshgiftBlockReason(job, b.Name) != "":
+			reasons = append(reasons, sshgiftBlockReason(job, b.Name))
 		case !b.PublicOK && !job.hostAllowed():
 			// The specific policy reason comes first: it holds whether
 			// the backend is up or not (SEC-1, PRD §7).

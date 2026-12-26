@@ -189,12 +189,20 @@ func (sc *scheduler) pickRelay(ctx context.Context, job dbgen.Job, repo dbgen.Re
 	if err != nil {
 		return relayPick{}, "could not read routing state"
 	}
+	sandboxed := sandboxedFork(job, repo)
+	defaultMaxMin := int64(0)
+	if pr, ok := pass.profiles["default"]; ok {
+		defaultMaxMin = pr.MaxJobMinutes
+	}
 	jobRoute := jobForRoute{
 		RepoFullName: job.FullName, Visibility: repo.Visibility,
 		Profile: "default", ProfileArch: archForNeed(need),
-		RepoAllowedOnHost: repo.AllowHost != 0,
-		SandboxedFork:     sandboxedFork(job, repo),
-		ForkLocked:        forkLocked(repo),
+		ProfileMaxMinutes:    int(jobCeiling(defaultMaxMin, sandboxed) / time.Minute),
+		Event:                job.Event,
+		RepoAllowedOnHost:    repo.AllowHost != 0,
+		RepoAllowedOnSSHGift: repo.AllowSshgift != 0,
+		SandboxedFork:        sandboxed,
+		ForkLocked:           forkLocked(repo),
 	}
 	rule := matchRule(jobRoute, pass.routes)
 	strategy := "round_robin"

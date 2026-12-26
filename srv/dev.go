@@ -91,7 +91,7 @@ func (s *Server) startDemo() error {
 	}
 	// Fake VMs stand in for exe.dev; the Mac is a real in-process agent.
 	s.scheduler.backends.factory = func(row dbgen.Backend) (backend.Backend, error) {
-		if row.Kind == "exedev" {
+		if row.Kind == "exedev" || row.Kind == "sshgift" {
 			return fake.New(fake.Options{RunSeconds: 9, Slots: int(row.Slots)}), nil
 		}
 		return s.productionBackends(row)

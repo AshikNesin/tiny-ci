@@ -1028,6 +1028,26 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 		return
 	}
 
+	// Defense-in-depth before minting any GitHub runner credential: if a repo
+	// became private, revoked ssh.gift opt-in, carries a privileged event, or
+	// the profile ceiling grew past 10m since routing, refuse immediately
+	// without minting a JIT runner token.
+	maxMinutes := int(jobCeiling(profile.MaxJobMinutes, sandboxedFork(job, repo)) / time.Minute)
+	if backendRow.Kind == "sshgift" {
+		if reason := sshgiftBlockReason(jobForRoute{
+			RepoFullName:         job.FullName,
+			Visibility:           repo.Visibility,
+			Profile:              profile.Name,
+			ProfileArch:          profile.Arch,
+			ProfileMaxMinutes:    maxMinutes,
+			Event:                job.Event,
+			RepoAllowedOnSSHGift: repo.AllowSshgift != 0,
+		}, backendRow.Name); reason != "" {
+			sc.provisionFailed(job.ID, backendID, "blocked: "+reason)
+			return
+		}
+	}
+
 	// 1. Instance row + name (tci-<instance id> doubles as the runner name
 	// GitHub reports back in the in_progress webhook).
 	res, err := q.InsertInstance(ctx, dbgen.InsertInstanceParams{
@@ -1053,12 +1073,16 @@ func (sc *scheduler) provision(job dbgen.Job, backendID int64, profile dbgen.Pro
 	}
 
 	// 3. Create the VM and start the runner in it (PRD §4 step 4).
+	cacheMode := job.CacheMode
+	if backendRow.Kind == "sshgift" {
+		cacheMode = "none"
+	}
 	spec := backend.Spec{
 		InstanceID: instanceID, Name: name, Profile: profile.Name, Arch: profile.Arch,
 		CPU: int(profile.Cpu), MemoryMB: int(profile.MemoryMb), DiskGB: int(profile.DiskGb),
-		Image: profile.Image, JITConfig: jit, CacheMode: job.CacheMode,
+		Image: profile.Image, JITConfig: jit, CacheMode: cacheMode,
 		RepoFullName: job.FullName,
-		MaxMinutes:   int(jobCeiling(profile.MaxJobMinutes, sandboxedFork(job, repo)) / time.Minute),
+		MaxMinutes:   maxMinutes,
 	}
 	inst, err := be.Create(ctx, spec)
 	if err != nil {

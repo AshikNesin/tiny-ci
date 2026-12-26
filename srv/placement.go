@@ -148,13 +148,33 @@ func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
 	if job.WaitingSince != nil {
 		waitingSince = *job.WaitingSince
 	}
-	// A one-time label from a relay stays on the host the relay chose.
+	sandboxed := sandboxedFork(job, repo)
+	jobRoute := jobForRoute{
+		RepoFullName: job.FullName, Visibility: repo.Visibility,
+		Profile: job.Profile, ProfileArch: profile.Arch,
+		ProfileMaxMinutes:    int(jobCeiling(profile.MaxJobMinutes, sandboxed) / time.Minute),
+		Event:                job.Event,
+		RepoAllowedOnHost:    repo.AllowHost != 0,
+		RepoAllowedOnSSHGift: repo.AllowSshgift != 0,
+		SandboxedFork:        sandboxed,
+		ForkLocked:           forkLocked(repo),
+	}
+
+	// A one-time label from a relay stays on the host the relay chose,
+	// re-checking eligibility (e.g. if ssh.gift opt-in or visibility changed).
 	if backendID, reason, ok := p.routedBackend(job); ok {
 		if reason != "" {
 			return note("waiting", reason)
 		}
-		if b, exists := p.backends[backendID]; exists && b.FreeSlots > 0 && b.Enabled && !b.Unhealthy {
-			return placementAction{Kind: actRoute, State: "provisioning", BackendID: backendID}
+		if b, exists := p.backends[backendID]; exists {
+			if b.Kind == "sshgift" {
+				if why := sshgiftBlockReason(jobRoute, b.Name); why != "" {
+					return note("waiting", why)
+				}
+			}
+			if b.FreeSlots > 0 && b.Enabled && !b.Unhealthy {
+				return placementAction{Kind: actRoute, State: "provisioning", BackendID: backendID}
+			}
 		}
 		name := p.backendName(backendID)
 		return note("waiting", name+" is full")
@@ -164,13 +184,7 @@ func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
 		return a
 	}
 	d := route(routeInput{
-		Job: jobForRoute{
-			RepoFullName: job.FullName, Visibility: repo.Visibility,
-			Profile: job.Profile, ProfileArch: profile.Arch,
-			RepoAllowedOnHost: repo.AllowHost != 0,
-			SandboxedFork:     sandboxedFork(job, repo),
-			ForkLocked:        forkLocked(repo),
-		},
+		Job:   jobRoute,
 		Rules: p.routes, Backends: p.backends, RuleUsage: p.ruleUsage,
 		Now: p.now, WaitingSince: waitingSince, Cursor: p.cursor,
 	})

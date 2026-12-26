@@ -139,6 +139,7 @@ function BackendCard({ backend }: { backend: Backend }) {
 
   const health = HEALTH_BADGE[backend.health.state] ?? HEALTH_BADGE.offline;
   const isMac = backend.kind === "agent";
+  const isSSHGift = backend.kind === "sshgift";
 
   return (
     <Card>
@@ -152,7 +153,7 @@ function BackendCard({ backend }: { backend: Backend }) {
           )}
         </CardTitle>
         <CardDescription>
-          {isMac ? "Mac" : "exe.dev"}
+          {isMac ? "Mac" : isSSHGift ? "ssh.gift (8×16, ≤10m public)" : "exe.dev"}
           {backend.arch !== "either" ? ` · ${backend.arch}` : ""}
           {backend.health.note ? ` · ${backend.health.note}` : ""}
         </CardDescription>
@@ -202,7 +203,15 @@ function BackendCard({ backend }: { backend: Backend }) {
           </div>
           <SlotMeter used={backend.inUse} total={backend.slots} muted={!backend.enabled} />
         </div>
-        {isMac ? <Agents agents={backend.agents} /> : <Spend backend={backend} />}
+        {isMac ? (
+          <Agents agents={backend.agents} />
+        ) : isSSHGift ? (
+          <Text variant="meta" className="block">
+            Ephemeral 8 vCPU / 16 GiB amd64 VMs (15m hard TTL). Public, opted-in, secret-free jobs with ≤10m ceiling only.
+          </Text>
+        ) : (
+          <Spend backend={backend} />
+        )}
         {joinCode ? <JoinCommand code={joinCode} /> : null}
       </CardContent>
       <HostSettings backend={backend} open={settingsOpen} onOpenChange={setSettingsOpen} />
@@ -278,7 +287,9 @@ function HostSettings({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{backend.name}</DialogTitle>
-          <DialogDescription>{backend.kind === "exedev" ? "exe.dev" : "Mac"} host settings</DialogDescription>
+          <DialogDescription>
+            {backend.kind === "exedev" ? "exe.dev" : backend.kind === "sshgift" ? "ssh.gift" : "Mac"} host settings
+          </DialogDescription>
         </DialogHeader>
         <form
           className="space-y-5"
@@ -302,9 +313,11 @@ function HostSettings({
             <Text variant="meta" className="block">
               {backend.kind === "exedev"
                 ? "How many exe.dev VMs may run at once."
-                : agentLimit > 0 && agentLimit < backend.slots
-                  ? `The Mac's agent allows only ${agentLimit}, so ${agentLimit} are used. Raise "slots" in ~/.config/tiny-ci/agent.json on the Mac and restart the agent.`
-                  : "How many job VMs may run at once on this Mac. The agent's own limit (slots in ~/.config/tiny-ci/agent.json) can lower it."}
+                : backend.kind === "sshgift"
+                  ? "How many concurrent 8 vCPU / 16 GiB ssh.gift VMs may run at once."
+                  : agentLimit > 0 && agentLimit < backend.slots
+                    ? `The Mac's agent allows only ${agentLimit}, so ${agentLimit} are used. Raise "slots" in ~/.config/tiny-ci/agent.json on the Mac and restart the agent.`
+                    : "How many job VMs may run at once on this Mac. The agent's own limit (slots in ~/.config/tiny-ci/agent.json) can lower it."}
             </Text>
           </div>
           {backend.kind === "exedev" ? (

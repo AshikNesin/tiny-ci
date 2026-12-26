@@ -521,11 +521,14 @@ func (s *Server) handleV1CreateBackend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name is required (max 60 chars)")
 		return
 	}
-	if in.Kind != "exedev" && in.Kind != "agent" {
-		writeErr(w, http.StatusBadRequest, "kind must be exedev or agent")
+	if in.Kind != "exedev" && in.Kind != "agent" && in.Kind != "sshgift" {
+		writeErr(w, http.StatusBadRequest, "kind must be exedev, sshgift or agent")
 		return
 	}
-	if in.Arch == "" {
+	if in.Kind == "sshgift" {
+		// ssh.gift only provides x86_64 VMs and is free / tokenless.
+		in.Arch = "amd64"
+	} else if in.Arch == "" {
 		in.Arch = "either"
 	}
 	if in.Arch != "arm64" && in.Arch != "amd64" && in.Arch != "either" {
@@ -537,7 +540,7 @@ func (s *Server) handleV1CreateBackend(w http.ResponseWriter, r *http.Request) {
 		slots = *in.Slots
 	}
 	var spendCap int64
-	if in.SpendCapCents != nil && *in.SpendCapCents >= 0 {
+	if in.Kind == "exedev" && in.SpendCapCents != nil && *in.SpendCapCents >= 0 {
 		spendCap = *in.SpendCapCents
 	}
 	var sealed *string
@@ -619,14 +622,17 @@ func (s *Server) handleV1UpdateBackend(w http.ResponseWriter, r *http.Request) {
 	if in.Slots != nil && *in.Slots > 0 {
 		b.Slots = *in.Slots
 	}
-	if in.Arch != "" {
+	if b.Kind == "sshgift" {
+		b.Arch = "amd64"
+		b.SpendCapCents = 0
+	} else if in.Arch != "" {
 		if in.Arch != "arm64" && in.Arch != "amd64" && in.Arch != "either" {
 			writeErr(w, http.StatusBadRequest, "arch must be arm64, amd64 or either")
 			return
 		}
 		b.Arch = in.Arch
 	}
-	if in.SpendCapCents != nil && *in.SpendCapCents >= 0 {
+	if b.Kind != "sshgift" && in.SpendCapCents != nil && *in.SpendCapCents >= 0 {
 		b.SpendCapCents = *in.SpendCapCents
 	}
 	enabled := b.Enabled
@@ -1021,6 +1027,7 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ForkPolicy         *string  `json:"forkPolicy"`
 		AllowHost          *bool    `json:"allowHost"`
+		AllowSSHGift       *bool    `json:"allowSshgift"`
 		AllowSessions      *bool    `json:"allowSessions"`
 		CacheWriteBranches []string `json:"cacheWriteBranches"`
 		AllowedProfiles    []string `json:"allowedProfiles"`
@@ -1052,6 +1059,17 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 			rp.AllowHost = 0
 		}
 	}
+	if in.AllowSSHGift != nil {
+		if *in.AllowSSHGift {
+			if rp.Visibility != "public" {
+				writeErr(w, http.StatusBadRequest, "ssh.gift can only be enabled for public repositories")
+				return
+			}
+			rp.AllowSshgift = 1
+		} else {
+			rp.AllowSshgift = 0
+		}
+	}
 	if in.AllowSessions != nil {
 		rp.AllowSessions = 0
 		if *in.AllowSessions {
@@ -1070,7 +1088,7 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 		rp.ConcurrencyLimit = *in.ConcurrencyLimit
 	}
 	if err := q.UpdateRepoSettings(r.Context(), dbgen.UpdateRepoSettingsParams{
-		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost,
+		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost, AllowSshgift: rp.AllowSshgift,
 		CacheWriteBranches: rp.CacheWriteBranches, AllowedProfiles: rp.AllowedProfiles,
 		ConcurrencyLimit: rp.ConcurrencyLimit, AllowSessions: rp.AllowSessions, ID: rp.ID,
 	}); err != nil {

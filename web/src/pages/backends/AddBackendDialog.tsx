@@ -29,7 +29,7 @@ import { CopyButton } from "@/components/copy";
 
 const schema = z
   .object({
-    kind: z.enum(["exedev", "agent"]),
+    kind: z.enum(["exedev", "sshgift", "agent"]),
     name: z.string().min(1, "Give the host a name"),
     slots: z.coerce.number().int().min(1, "At least one slot").max(64, "Too many slots"),
     arch: z.enum(["either", "arm64", "amd64"]),
@@ -63,13 +63,16 @@ function KindSelect() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="exedev">exe.dev sandbox</SelectItem>
+              <SelectItem value="sshgift">ssh.gift (ephemeral 8×16, ≤10m public)</SelectItem>
               <SelectItem value="agent">Mac mini</SelectItem>
             </SelectContent>
           </Select>
           <Text variant="meta" className="block">
             {kind === "exedev"
               ? "Fresh VMs created through exe.dev's API, billed by the second."
-              : "A Mac running tiny-ci agent; it dials out, no inbound ports."}
+              : kind === "sshgift"
+                ? "Free on-demand 8 vCPU / 16 GiB amd64 VMs on ssh.gift (15m hard TTL). Public, opted-in, secret-free jobs with ≤10m profiles only; never sends your credentials."
+                : "A Mac running tiny-ci agent; it dials out, no inbound ports."}
           </Text>
         </div>
       )}
@@ -78,7 +81,15 @@ function KindSelect() {
 }
 
 function ArchSelect() {
-  const { control } = useFormContext<FormValues>();
+  const { control, watch } = useFormContext<FormValues>();
+  if (watch("kind") === "sshgift") {
+    return (
+      <div className="space-y-2">
+        <Label>Architecture</Label>
+        <Input value="amd64 (fixed)" disabled />
+      </div>
+    );
+  }
   return (
     <Controller
       control={control}
@@ -99,6 +110,20 @@ function ArchSelect() {
         </div>
       )}
     />
+  );
+}
+
+function SpendCapField() {
+  const { watch } = useFormContext<FormValues>();
+  if (watch("kind") !== "exedev") return null;
+  return (
+    <FormField
+      name="spendCapDollars"
+      label="Spend cap (USD / month)"
+      hint="0 = no cap. When the cap is reached the host is skipped."
+    >
+      <Input type="number" min={0} step="1" placeholder="50" />
+    </FormField>
   );
 }
 
@@ -173,14 +198,14 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactElement }) {
   const [joinCode, setJoinCode] = useState<string | null>(null);
 
   const create = useAction(
-    (v: { kind: "exedev" | "agent"; name: string; slots: number; arch: "either" | "arm64" | "amd64"; spendCapCents: number; token?: string }) =>
+    (v: { kind: "exedev" | "sshgift" | "agent"; name: string; slots: number; arch: "either" | "arm64" | "amd64"; spendCapCents: number; token?: string }) =>
       tinyCi.createBackend({
         name: v.name,
         kind: v.kind,
         slots: v.slots,
-        arch: v.arch,
-        spendCapCents: v.spendCapCents,
-        token: v.token || undefined,
+        arch: v.kind === "sshgift" ? "amd64" : v.arch,
+        spendCapCents: v.kind === "exedev" ? v.spendCapCents : 0,
+        token: v.kind === "exedev" ? v.token || undefined : undefined,
       }),
     {
       success: (_, v) =>
@@ -189,7 +214,12 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactElement }) {
               title: "Mac host added",
               description: "Run the join command on the Mac to connect it.",
             }
-          : { title: "exe.dev host added", description: `${v.name} is ready to run jobs.` },
+          : v.kind === "sshgift"
+            ? {
+                title: "ssh.gift host added",
+                description: `${v.name} will run opted-in ≤10m public jobs on 8×16 VMs.`,
+              }
+            : { title: "exe.dev host added", description: `${v.name} is ready to run jobs.` },
       errorTitle: "Could not add the host",
       fallback: "Unable to add the host",
       invalidate: [keys.backends, keys.router],
@@ -263,13 +293,7 @@ export function AddBackendDialog({ trigger }: { trigger?: ReactElement }) {
               </FormField>
               <ArchSelect />
             </div>
-            <FormField
-              name="spendCapDollars"
-              label="Spend cap (USD / month)"
-              hint="0 = no cap. When the cap is reached the host is skipped."
-            >
-              <Input type="number" min={0} step="1" placeholder="50" />
-            </FormField>
+            <SpendCapField />
             <TokenField />
             <Button type="submit" size="lg" className="w-full" disabled={create.isPending}>
               {create.isPending ? <Loader2 className="animate-spin" /> : <Plus />}

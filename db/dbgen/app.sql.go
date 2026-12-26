@@ -680,7 +680,7 @@ func (q *Queries) GetGithubApp(ctx context.Context) (GithubApp, error) {
 }
 
 const getRepo = `-- name: GetRepo :one
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions FROM repos WHERE id = ?
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions, allow_sshgift FROM repos WHERE id = ?
 `
 
 func (q *Queries) GetRepo(ctx context.Context, id int64) (Repo, error) {
@@ -703,12 +703,13 @@ func (q *Queries) GetRepo(ctx context.Context, id int64) (Repo, error) {
 		&i.CreatedAt,
 		&i.ForkSeenAt,
 		&i.AllowSessions,
+		&i.AllowSshgift,
 	)
 	return i, err
 }
 
 const getRepoByFullName = `-- name: GetRepoByFullName :one
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions FROM repos WHERE full_name = ?
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions, allow_sshgift FROM repos WHERE full_name = ?
 `
 
 func (q *Queries) GetRepoByFullName(ctx context.Context, fullName string) (Repo, error) {
@@ -731,6 +732,7 @@ func (q *Queries) GetRepoByFullName(ctx context.Context, fullName string) (Repo,
 		&i.CreatedAt,
 		&i.ForkSeenAt,
 		&i.AllowSessions,
+		&i.AllowSshgift,
 	)
 	return i, err
 }
@@ -1141,7 +1143,7 @@ func (q *Queries) ListLiveCISessions(ctx context.Context) ([]CiSession, error) {
 }
 
 const listRepos = `-- name: ListRepos :many
-SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions FROM repos ORDER BY full_name
+SELECT id, installation_id, full_name, owner, name, visibility, fork_policy, allow_host, cache_write_branches, allowed_profiles, concurrency_limit, default_branch, updated_at, created_at, fork_seen_at, allow_sessions, allow_sshgift FROM repos ORDER BY full_name
 `
 
 func (q *Queries) ListRepos(ctx context.Context) ([]Repo, error) {
@@ -1170,6 +1172,7 @@ func (q *Queries) ListRepos(ctx context.Context) ([]Repo, error) {
 			&i.CreatedAt,
 			&i.ForkSeenAt,
 			&i.AllowSessions,
+			&i.AllowSshgift,
 		); err != nil {
 			return nil, err
 		}
@@ -1622,7 +1625,7 @@ func (q *Queries) UpdateBackend(ctx context.Context, arg UpdateBackendParams) er
 
 const updateRepoSettings = `-- name: UpdateRepoSettings :exec
 UPDATE repos SET
-    fork_policy = ?, allow_host = ?, cache_write_branches = ?,
+    fork_policy = ?, allow_host = ?, allow_sshgift = ?, cache_write_branches = ?,
     allowed_profiles = ?, concurrency_limit = ?, allow_sessions = ?,
     updated_at = CURRENT_TIMESTAMP
 WHERE id = ?
@@ -1631,6 +1634,7 @@ WHERE id = ?
 type UpdateRepoSettingsParams struct {
 	ForkPolicy         string `json:"fork_policy"`
 	AllowHost          int64  `json:"allow_host"`
+	AllowSshgift       int64  `json:"allow_sshgift"`
 	CacheWriteBranches string `json:"cache_write_branches"`
 	AllowedProfiles    string `json:"allowed_profiles"`
 	ConcurrencyLimit   int64  `json:"concurrency_limit"`
@@ -1642,6 +1646,7 @@ func (q *Queries) UpdateRepoSettings(ctx context.Context, arg UpdateRepoSettings
 	_, err := q.db.ExecContext(ctx, updateRepoSettings,
 		arg.ForkPolicy,
 		arg.AllowHost,
+		arg.AllowSshgift,
 		arg.CacheWriteBranches,
 		arg.AllowedProfiles,
 		arg.ConcurrencyLimit,

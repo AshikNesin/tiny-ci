@@ -43,6 +43,7 @@ const FORK_POLICIES: Record<ForkPolicy, { label: string; short: string; desc: st
 interface Draft {
   forkPolicy: ForkPolicy;
   allowHost: boolean;
+  allowSshgift: boolean;
   allowSessions: boolean;
   cacheWriteBranches: string;
   allowedProfiles: string;
@@ -52,6 +53,7 @@ interface Draft {
 const toDraft = (repo: RepoRow): Draft => ({
   forkPolicy: repo.forkPolicy,
   allowHost: repo.allowHost,
+  allowSshgift: repo.allowSshgift,
   allowSessions: repo.allowSessions,
   cacheWriteBranches: (repo.cacheWriteBranches ?? []).join(", "),
   allowedProfiles: (repo.allowedProfiles ?? []).join(", "),
@@ -63,6 +65,7 @@ function diff(repo: RepoRow, draft: Draft): RepoInput {
   const patch: RepoInput = {};
   if (draft.forkPolicy !== repo.forkPolicy) patch.forkPolicy = draft.forkPolicy;
   if (draft.allowHost !== repo.allowHost) patch.allowHost = draft.allowHost;
+  if (draft.allowSshgift !== repo.allowSshgift) patch.allowSshgift = draft.allowSshgift;
   if (draft.allowSessions !== repo.allowSessions) patch.allowSessions = draft.allowSessions;
   if (parseList(draft.cacheWriteBranches).join(",") !== (repo.cacheWriteBranches ?? []).join(","))
     patch.cacheWriteBranches = parseList(draft.cacheWriteBranches);
@@ -142,6 +145,9 @@ export function Repositories() {
                       Mac
                     </Place>
                   ) : null}
+                  {r.allowSshgift && r.visibility === "public" ? (
+                    <Place title="Public, secret-free jobs with ≤10m ceiling only">ssh.gift</Place>
+                  ) : null}
                   {r.allowSessions ? <Place>Cloud sessions</Place> : null}
                 </span>
               );
@@ -205,6 +211,7 @@ function Toggle({
   help,
   warning,
   checked,
+  disabled,
   onChange,
 }: {
   id: string;
@@ -212,6 +219,7 @@ function Toggle({
   help: string;
   warning?: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (on: boolean) => void;
 }) {
   return (
@@ -227,7 +235,7 @@ function Toggle({
           </Text>
         ) : null}
       </div>
-      <Switch id={id} checked={checked} onCheckedChange={onChange} />
+      <Switch id={id} checked={checked} disabled={disabled} onCheckedChange={onChange} />
     </div>
   );
 }
@@ -248,7 +256,15 @@ function RepoDialog({ repo, onClose }: { repo: RepoRow; onClose: () => void }) {
             confirmLabel: "Allow on Mac",
             destructive: true,
           }
-        : null,
+        : v.patch.allowSshgift === true
+          ? {
+              title: "Allow this public repo on ssh.gift?",
+              description:
+                "ssh.gift is a public third-party SSH VM host with no SLA. Only enable this for public repositories whose ≤10m workflows carry NO repository secrets, deploy keys, or write tokens. Private repos, releases, deployments, and pull_request_target are always blocked automatically.",
+              confirmLabel: "Allow on ssh.gift",
+              destructive: true,
+            }
+          : null,
     success: `Saved ${repo.fullName}`,
     errorTitle: "Could not save the repository",
     fallback: "Unable to save the repository settings",
@@ -287,6 +303,23 @@ function RepoDialog({ repo, onClose }: { repo: RepoRow; onClose: () => void }) {
                 warning={mayUseMac({ ...repo, allowHost: draft.allowHost }) ? macWarning({ ...repo, forkPolicy: draft.forkPolicy, allowHost: draft.allowHost }) : ""}
                 checked={draft.allowHost}
                 onChange={(allowHost) => set({ allowHost })}
+              />
+              <Toggle
+                id="repo-allow-sshgift"
+                label="Run short jobs on ssh.gift"
+                help={
+                  repo.visibility === "public"
+                    ? "Lets routing rules send ≤10m amd64 jobs to free 8×16 ssh.gift VMs. Only enable when ≤10m workflows carry zero repository secrets or write tokens."
+                    : "Blocked for private repositories: private code and credentials never leave your own hosts."
+                }
+                warning={
+                  draft.allowSshgift && repo.visibility === "public"
+                    ? "Public third-party host: keep secret-bearing or release workflows on >10m profiles or your own hosts."
+                    : ""
+                }
+                checked={repo.visibility === "public" && draft.allowSshgift}
+                disabled={repo.visibility !== "public"}
+                onChange={(allowSshgift) => set({ allowSshgift })}
               />
               <Toggle
                 id="repo-allow-sessions"
