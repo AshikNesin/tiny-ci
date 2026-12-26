@@ -35,6 +35,10 @@ type Server struct {
 	exedevHTTP      *http.Client
 	exedevRateCents int64 // cents per VM-hour for spend tracking; 0 = off
 
+	// ssh.gift backend plumbing (tests point these at an in-process SSH server).
+	sshgiftAddr    string
+	sshgiftHostKey string
+
 	scheduler *scheduler
 	hub       *agentHub
 
@@ -119,7 +123,7 @@ func (s *Server) setUpDatabase(dbPath string) error {
 func (s *Server) Serve(ctx context.Context, addr string) error {
 	s.Start()
 	defer s.Stop()
-	stype := "exedev + agent"
+	stype := "exedev + sshgift + agent"
 	if s.demo {
 		stype = "demo (fake GitHub + fake VMs)"
 	}

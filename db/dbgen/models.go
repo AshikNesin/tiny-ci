@@ -248,6 +248,7 @@ type Repo struct {
 	CreatedAt          time.Time  `json:"created_at"`
 	ForkSeenAt         *time.Time `json:"fork_seen_at"`
 	AllowSessions      int64      `json:"allow_sessions"`
+	AllowSshgift       int64      `json:"allow_sshgift"`
 }
 
 type Route struct {

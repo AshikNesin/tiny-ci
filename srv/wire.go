@@ -353,6 +353,7 @@ type repoRow struct {
 	Visibility         string   `json:"visibility"`
 	ForkPolicy         string   `json:"forkPolicy"`
 	AllowHost          bool     `json:"allowHost"`
+	AllowSSHGift       bool     `json:"allowSshgift"`
 	AllowSessions      bool     `json:"allowSessions"`
 	CacheWriteBranches []string `json:"cacheWriteBranches"`
 	AllowedProfiles    []string `json:"allowedProfiles"`
@@ -379,7 +380,9 @@ func toRepoRow(rp dbgen.Repo) repoRow {
 	}
 	return repoRow{
 		ID: rp.ID, FullName: rp.FullName, Visibility: rp.Visibility,
-		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost != 0, AllowSessions: rp.AllowSessions != 0,
+		ForkPolicy: rp.ForkPolicy, AllowHost: rp.AllowHost != 0,
+		AllowSSHGift:       rp.AllowSshgift != 0 && rp.Visibility == "public",
+		AllowSessions:      rp.AllowSessions != 0,
 		CacheWriteBranches: branches, AllowedProfiles: profiles,
 		ConcurrencyLimit: rp.ConcurrencyLimit, DefaultBranch: rp.DefaultBranch,
 		ForkSeenAt: rp.ForkSeenAt, UpdatedAt: rp.UpdatedAt,

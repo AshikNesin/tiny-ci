@@ -11,11 +11,13 @@ package srv
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 
 	"github.com/ashiknesin/tiny-ci/backend"
 	"github.com/ashiknesin/tiny-ci/backend/exedev"
 	"github.com/ashiknesin/tiny-ci/backend/remote"
+	"github.com/ashiknesin/tiny-ci/backend/sshgift"
 	"github.com/ashiknesin/tiny-ci/db/dbgen"
 )
 
@@ -44,6 +46,9 @@ func connectionFingerprint(row dbgen.Backend) string {
 	token := ""
 	if row.SealedToken != nil {
 		token = *row.SealedToken
+	}
+	if row.Kind == "sshgift" {
+		return row.Kind + "\x00" + strconv.FormatInt(row.Slots, 10)
 	}
 	return row.Kind + "\x00" + token
 }
@@ -105,6 +110,12 @@ func (s *Server) productionBackends(row dbgen.Backend) (backend.Backend, error) 
 			token = string(raw)
 		}
 		return exedev.New(exedev.Options{Token: token, BaseURL: s.exedevBase, HTTP: s.exedevHTTP}), nil
+	case "sshgift":
+		return sshgift.New(sshgift.Options{
+			Addr:     s.sshgiftAddr,
+			HostKey:  s.sshgiftHostKey,
+			MaxSlots: int(row.Slots),
+		})
 	case "agent", kindSession:
 		return remote.New(s.hub, row.ID), nil
 	}

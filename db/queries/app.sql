@@ -99,7 +99,7 @@ UPDATE repos SET default_branch = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
 
 -- name: UpdateRepoSettings :exec
 UPDATE repos SET
-    fork_policy = ?, allow_host = ?, cache_write_branches = ?,
+    fork_policy = ?, allow_host = ?, allow_sshgift = ?, cache_write_branches = ?,
     allowed_profiles = ?, concurrency_limit = ?, allow_sessions = ?,
     updated_at = CURRENT_TIMESTAMP
 WHERE id = ?;

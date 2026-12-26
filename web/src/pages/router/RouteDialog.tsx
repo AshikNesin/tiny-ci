@@ -278,8 +278,9 @@ export function RouteDialog({
                       <SelectContent>
                         {backends.map((b) => (
                           <SelectItem key={b.id} value={String(b.id)}>
-                            {b.name} · {b.kind === "exedev" ? "exe.dev" : "Mac"} · {b.arch} ·{" "}
-                            {b.slots} slots
+                            {b.name} ·{" "}
+                            {b.kind === "exedev" ? "exe.dev" : b.kind === "sshgift" ? "ssh.gift" : "Mac"} ·{" "}
+                            {b.arch} · {b.slots} slots
                           </SelectItem>
                         ))}
                         {row.missing ? (
