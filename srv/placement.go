@@ -32,6 +32,9 @@ type placementPass struct {
 	repos     map[int64]dbgen.Repo
 	sessions  []sessionRef // live cloud sessions (sessions.go)
 	now       time.Time
+	cursor    int // round-robin cursor for this pass
+	routed    map[int64]dbgen.Relay
+	providers map[int64]string
 }
 
 // jobRetry is the scheduler's in-memory retry state for one job.
@@ -82,6 +85,11 @@ const retrySuffix = "; retrying in "
 // decide is the placement policy for one queued/waiting job. Pure: it
 // reads only the pass and its arguments.
 func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
+	// Relay jobs are answered by the scheduler, not placed on a host.
+	if isRelayJob(job) {
+		return note("waiting", "answering relay")
+	}
+
 	// Run context (event/fork) is a precondition: the fork policy and the
 	// cache trust rule need it, and nothing a job reports may stand in.
 	if job.Event == "" {
@@ -96,11 +104,26 @@ func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
 	if !ok {
 		return note("failed", "repository is no longer installed")
 	}
+	// A job the relay sent to an external provider waits for that
+	// provider's runner; tiny-ci does not boot a VM for it.
+	if job.Profile == "hosted" || job.ProviderID != nil {
+		name := "the provider"
+		if job.ProviderID != nil {
+			if n := p.providers[*job.ProviderID]; n != "" {
+				name = n
+			}
+		}
+		return note("waiting", "waiting for "+name+" to pick up the job")
+	}
 	// Fork PR policy (PRD §7): refuse creates no VM.
 	if repo.ForkPolicy == "refuse" && job.ForkFullName != "" {
 		return note("refused", "refused: fork PR ("+job.ForkFullName+")")
 	}
-	profile, ok := p.profiles[job.Profile]
+	profileName := job.Profile
+	if isRoutedJob(job) {
+		profileName = "default"
+	}
+	profile, ok := p.profiles[profileName]
 	if !ok {
 		return note("failed", "profile "+job.Profile+" is not defined — add it on the Profiles page")
 	}
@@ -125,6 +148,17 @@ func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
 	if job.WaitingSince != nil {
 		waitingSince = *job.WaitingSince
 	}
+	// A one-time label from a relay stays on the host the relay chose.
+	if backendID, reason, ok := p.routedBackend(job); ok {
+		if reason != "" {
+			return note("waiting", reason)
+		}
+		if b, exists := p.backends[backendID]; exists && b.FreeSlots > 0 && b.Enabled && !b.Unhealthy {
+			return placementAction{Kind: actRoute, State: "provisioning", BackendID: backendID}
+		}
+		name := p.backendName(backendID)
+		return note("waiting", name+" is full")
+	}
 	// The pull request's own cloud session comes before the rules.
 	if a, ok := p.sessionAction(job, repo, profile.Arch, waitingSince); ok {
 		return a
@@ -138,7 +172,7 @@ func (p *placementPass) decide(job dbgen.Job, rt jobRetry) placementAction {
 			ForkLocked:        forkLocked(repo),
 		},
 		Rules: p.routes, Backends: p.backends, RuleUsage: p.ruleUsage,
-		Now: p.now, WaitingSince: waitingSince,
+		Now: p.now, WaitingSince: waitingSince, Cursor: p.cursor,
 	})
 	if d.Chosen {
 		return placementAction{Kind: actRoute, State: "provisioning", BackendID: d.BackendID, RuleID: d.RuleID}
@@ -160,6 +194,25 @@ func (p *placementPass) reserve(job dbgen.Job, backendID, ruleID int64) {
 		p.ruleUsage[ruleID][backendID]++
 	}
 	p.repoSlots[job.RepoID]++
+}
+
+func (p *placementPass) routedBackend(job dbgen.Job) (int64, string, bool) {
+	id, ok := routedRelayID(parseStringList(job.Labels))
+	if !ok {
+		return 0, "", false
+	}
+	// The pass does not open the database: the scheduler fills Routed.
+	if p.routed == nil {
+		return 0, "relay decision not found", true
+	}
+	rel, found := p.routed[id]
+	if !found {
+		return 0, "relay decision not found", true
+	}
+	if rel.TargetKind != "backend" {
+		return 0, "relay did not pick a local host", true
+	}
+	return rel.TargetID, "", true
 }
 
 func (p *placementPass) backendName(id int64) string {
@@ -225,6 +278,21 @@ func (sc *scheduler) loadPlacementPass(ctx context.Context, q *dbgen.Queries) (*
 		for _, r := range rows {
 			p.repos[r.ID] = r
 		}
+	}
+	p.providers = map[int64]string{}
+	if rows, err := q.ListProviders(ctx); err == nil {
+		for _, pr := range rows {
+			p.providers[pr.ID] = pr.Name
+		}
+	}
+	p.routed = map[int64]dbgen.Relay{}
+	if rows, err := q.ListRelays(ctx); err == nil {
+		for _, rel := range rows {
+			p.routed[rel.GithubJobID] = rel
+		}
+	}
+	if v, err := q.GetRouterState(ctx, "rr:direct"); err == nil {
+		fmt.Sscanf(v, "%d", &p.cursor)
 	}
 	return p, nil
 }

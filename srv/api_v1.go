@@ -129,6 +129,12 @@ func (s *Server) v1Routes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/backends/{id}", s.v1(s.handleV1DeleteBackend))
 	mux.HandleFunc("POST /api/v1/backends/{id}/join-code", s.v1(s.handleV1JoinCode))
 
+	// External GitHub Actions providers.
+	mux.HandleFunc("GET /api/v1/providers", s.v1(s.handleV1Providers))
+	mux.HandleFunc("POST /api/v1/providers", s.v1(s.handleV1CreateProvider))
+	mux.HandleFunc("PATCH /api/v1/providers/{id}", s.v1(s.handleV1UpdateProvider))
+	mux.HandleFunc("DELETE /api/v1/providers/{id}", s.v1(s.handleV1DeleteProvider))
+
 	// Cloud sessions.
 	mux.HandleFunc("GET /api/v1/sessions", s.v1(s.handleV1Sessions))
 	mux.HandleFunc("POST /api/v1/session-keys", s.v1(s.handleV1CreateSessionKey))

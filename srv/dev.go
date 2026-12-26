@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -258,8 +259,36 @@ func seedDemoConfig(q *dbgen.Queries) error {
 			if _, err := q.CreateRoute(ctx, dbgen.CreateRouteParams{
 				Position: rule.position, MatchRepo: rule.repo, MatchVisibility: rule.visibility,
 				MatchProfile: rule.profile, BackendsJson: rule.backends, OverflowWaitSeconds: rule.overflow,
+				Strategy: "ordered", ProvidersJson: "[]",
 			}); err != nil {
 				return err
+			}
+		}
+	}
+	// Demo: turn on a few free-tier providers and round-robin the private rule
+	// so the dashboard shows the pool. Direct runs-on: tiny-ci jobs still
+	// only use local hosts; relay jobs can land on a provider.
+	if rows, err := q.ListProviders(ctx); err == nil {
+		for _, p := range rows {
+			if p.Slug == "groundbox" || p.Slug == "runloft" || p.Slug == "checklane" {
+				_ = q.SetProviderEnabled(ctx, dbgen.SetProviderEnabledParams{Enabled: 1, ID: p.ID})
+			}
+			if p.Slug == "groundbox" {
+				_ = q.AddProviderUsage(ctx, dbgen.AddProviderUsageParams{
+					UsageMonth: utcMonth(time.Now()), UsageMinutes: 420, UsageStarts: 38,
+					UsageDay: utcDay(time.Now()), UsageDayStarts: 6, ID: p.ID,
+				})
+			}
+		}
+	}
+	if routes, err := q.ListRoutes(ctx); err == nil {
+		for _, rt := range routes {
+			if rt.MatchVisibility == "private" && rt.MatchRepo == "" {
+				_ = q.UpdateRoute(ctx, dbgen.UpdateRouteParams{
+					MatchRepo: rt.MatchRepo, MatchVisibility: rt.MatchVisibility, MatchProfile: rt.MatchProfile,
+					BackendsJson: rt.BackendsJson, OverflowWaitSeconds: rt.OverflowWaitSeconds,
+					Strategy: "round_robin", ProvidersJson: "[]", ID: rt.ID,
+				})
 			}
 		}
 	}
@@ -435,8 +464,9 @@ type fakeRun struct {
 // listings and webhook redelivery (empty).
 type fakeGithub struct {
 	*httptest.Server
-	mu   sync.Mutex
-	runs map[int64]fakeRun
+	mu      sync.Mutex
+	runs    map[int64]fakeRun
+	runners *fakeRunnerHub
 }
 
 func (f *fakeGithub) addRun(id int64, run fakeRun) {
@@ -455,8 +485,9 @@ func (f *fakeGithub) run(id int64) fakeRun {
 }
 
 func newFakeGithub() *fakeGithub {
-	f := &fakeGithub{runs: map[int64]fakeRun{}}
+	f := &fakeGithub{runs: map[int64]fakeRun{}, runners: newFakeRunnerHub()}
 	mux := http.NewServeMux()
+	f.runners.mount(mux)
 
 	handleJSON := func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
 
@@ -465,12 +496,23 @@ func newFakeGithub() *fakeGithub {
 	})
 	handleJSON("/repos/{owner}/{repo}/actions/runners/generate-jitconfig", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Name string `json:"name"`
+			Name   string   `json:"name"`
+			Labels []string `json:"labels"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		id := time.Now().UnixNano() % 900000
+		encoded := "demo-jit-" + body.Name
+		if isRelayLabel(body.Labels) {
+			rid, jit, err := f.runners.mint(body.Name, body.Labels)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			id, encoded = rid, jit
+		}
 		writeFakeJSON(w, map[string]any{
-			"runner":             map[string]any{"id": time.Now().UnixNano() % 900000, "name": body.Name},
-			"encoded_jit_config": "demo-jit-" + body.Name,
+			"runner":             map[string]any{"id": id, "name": body.Name},
+			"encoded_jit_config": encoded,
 			"expires_in":         3600,
 		})
 	})
@@ -511,6 +553,7 @@ func newFakeGithub() *fakeGithub {
 	})
 
 	f.Server = httptest.NewServer(mux)
+	f.runners.setBase(f.URL)
 	return f
 }
 
@@ -547,6 +590,10 @@ func simulateJob(s *Server, mux *http.ServeMux, gh *fakeGithub, jobID int64, job
 	if rand.IntN(5) == 0 {
 		labels = append(labels, "tiny-ci-large")
 	}
+	relay := rand.IntN(3) == 0
+	if relay {
+		labels = []string{"tiny-ci-relay", "linux", "x64"}
+	}
 	runID := jobID - 800000
 	// Some of release-hub's jobs are the cloud session's pull request.
 	session := repo.ID == demoSessionRepo.ID && rand.IntN(3) == 0
@@ -578,6 +625,11 @@ func simulateJob(s *Server, mux *http.ServeMux, gh *fakeGithub, jobID int64, job
 		"repository":   repoJSON(),
 		"installation": map[string]any{"id": 900001},
 	})
+
+	if relay {
+		simulateRelayFollowup(s, mux, gh, jobID, runID, repo, branch, jobName, repoJSON, runURL)
+		return
+	}
 
 	// 2. wait until the pipeline reaches runner_online (or a terminal state)
 	runnerName := ""
@@ -624,6 +676,76 @@ func simulateJob(s *Server, mux *http.ServeMux, gh *fakeGithub, jobID int64, job
 		"workflow_job": map[string]any{
 			"id": jobID, "run_id": runID, "status": "completed", "conclusion": conclusion,
 			"labels": labels, "runner_name": runnerName,
+		},
+		"repository":   repoJSON(),
+		"installation": map[string]any{"id": 900001},
+	})
+}
+
+// simulateRelayFollowup waits for the relay to answer, then runs the
+// downstream job on the label the relay returned.
+func simulateRelayFollowup(s *Server, mux *http.ServeMux, gh *fakeGithub, relayID, runID int64, repo demoRepo, branch, jobName string, repoJSON func() map[string]any, runURL string) {
+	label := ""
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		job, err := dbgen.New(s.DB).GetJobByGithubID(context.Background(), relayID)
+		if err == nil && (job.State == "cleaned" || job.State == "completed") {
+			label = job.RunnerLabel
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if label == "" {
+		return
+	}
+	downID := relayID + 500000
+	gh.addRun(runID, fakeRun{Event: "push", HeadBranch: branch})
+	sendDemoWebhook(mux, "workflow_job", map[string]any{
+		"action": "queued",
+		"workflow_job": map[string]any{
+			"id": downID, "run_id": runID, "run_attempt": 1, "name": jobName,
+			"html_url": runURL, "head_branch": branch, "status": "queued", "labels": []string{label},
+		},
+		"repository":   repoJSON(),
+		"installation": map[string]any{"id": 900001},
+	})
+	runnerName := "provider"
+	if strings.HasPrefix(label, "tiny-ci-r-") {
+		deadline = time.Now().Add(30 * time.Second)
+		runnerName = ""
+		for time.Now().Before(deadline) {
+			job, err := dbgen.New(s.DB).GetJobByGithubID(context.Background(), downID)
+			if err == nil && (job.State == "runner_online" || job.State == "running") {
+				runnerName = job.RunnerName
+				break
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		if runnerName == "" {
+			return
+		}
+	} else {
+		time.Sleep(400 * time.Millisecond)
+	}
+	sendDemoWebhook(mux, "workflow_job", map[string]any{
+		"action": "in_progress",
+		"workflow_job": map[string]any{
+			"id": downID, "run_id": runID, "status": "in_progress", "labels": []string{label},
+			"runner_name": runnerName, "runner_id": 1,
+		},
+		"repository":   repoJSON(),
+		"installation": map[string]any{"id": 900001},
+	})
+	time.Sleep(time.Duration(3+rand.IntN(5)) * time.Second)
+	conclusion := "success"
+	if rand.IntN(6) == 0 {
+		conclusion = "failure"
+	}
+	sendDemoWebhook(mux, "workflow_job", map[string]any{
+		"action": "completed",
+		"workflow_job": map[string]any{
+			"id": downID, "run_id": runID, "status": "completed", "conclusion": conclusion,
+			"labels": []string{label}, "runner_name": runnerName,
 		},
 		"repository":   repoJSON(),
 		"installation": map[string]any{"id": 900001},

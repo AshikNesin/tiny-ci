@@ -258,8 +258,8 @@ func (q *Queries) CreateJoinCode(ctx context.Context, arg CreateJoinCodeParams) 
 
 const createRoute = `-- name: CreateRoute :execresult
 
-INSERT INTO routes (position, match_repo, match_visibility, match_profile, backends_json, overflow_wait_seconds)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO routes (position, match_repo, match_visibility, match_profile, backends_json, overflow_wait_seconds, strategy, providers_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateRouteParams struct {
@@ -269,6 +269,8 @@ type CreateRouteParams struct {
 	MatchProfile        string `json:"match_profile"`
 	BackendsJson        string `json:"backends_json"`
 	OverflowWaitSeconds int64  `json:"overflow_wait_seconds"`
+	Strategy            string `json:"strategy"`
+	ProvidersJson       string `json:"providers_json"`
 }
 
 // routes (ordered; first match wins)
@@ -280,6 +282,8 @@ func (q *Queries) CreateRoute(ctx context.Context, arg CreateRouteParams) (sql.R
 		arg.MatchProfile,
 		arg.BackendsJson,
 		arg.OverflowWaitSeconds,
+		arg.Strategy,
+		arg.ProvidersJson,
 	)
 }
 
@@ -732,7 +736,7 @@ func (q *Queries) GetRepoByFullName(ctx context.Context, fullName string) (Repo,
 }
 
 const getRoute = `-- name: GetRoute :one
-SELECT id, position, match_repo, match_visibility, match_profile, backends_json, overflow_wait_seconds, created_at FROM routes WHERE id = ?
+SELECT id, position, match_repo, match_visibility, match_profile, backends_json, overflow_wait_seconds, created_at, strategy, providers_json FROM routes WHERE id = ?
 `
 
 func (q *Queries) GetRoute(ctx context.Context, id int64) (Route, error) {
@@ -747,6 +751,8 @@ func (q *Queries) GetRoute(ctx context.Context, id int64) (Route, error) {
 		&i.BackendsJson,
 		&i.OverflowWaitSeconds,
 		&i.CreatedAt,
+		&i.Strategy,
+		&i.ProvidersJson,
 	)
 	return i, err
 }
@@ -1179,7 +1185,7 @@ func (q *Queries) ListRepos(ctx context.Context) ([]Repo, error) {
 }
 
 const listRoutes = `-- name: ListRoutes :many
-SELECT id, position, match_repo, match_visibility, match_profile, backends_json, overflow_wait_seconds, created_at FROM routes ORDER BY position
+SELECT id, position, match_repo, match_visibility, match_profile, backends_json, overflow_wait_seconds, created_at, strategy, providers_json FROM routes ORDER BY position
 `
 
 func (q *Queries) ListRoutes(ctx context.Context) ([]Route, error) {
@@ -1200,6 +1206,8 @@ func (q *Queries) ListRoutes(ctx context.Context) ([]Route, error) {
 			&i.BackendsJson,
 			&i.OverflowWaitSeconds,
 			&i.CreatedAt,
+			&i.Strategy,
+			&i.ProvidersJson,
 		); err != nil {
 			return nil, err
 		}
@@ -1646,7 +1654,8 @@ func (q *Queries) UpdateRepoSettings(ctx context.Context, arg UpdateRepoSettings
 const updateRoute = `-- name: UpdateRoute :exec
 UPDATE routes SET
     match_repo = ?, match_visibility = ?, match_profile = ?,
-    backends_json = ?, overflow_wait_seconds = ?
+    backends_json = ?, overflow_wait_seconds = ?,
+    strategy = ?, providers_json = ?
 WHERE id = ?
 `
 
@@ -1656,6 +1665,8 @@ type UpdateRouteParams struct {
 	MatchProfile        string `json:"match_profile"`
 	BackendsJson        string `json:"backends_json"`
 	OverflowWaitSeconds int64  `json:"overflow_wait_seconds"`
+	Strategy            string `json:"strategy"`
+	ProvidersJson       string `json:"providers_json"`
 	ID                  int64  `json:"id"`
 }
 
@@ -1666,6 +1677,8 @@ func (q *Queries) UpdateRoute(ctx context.Context, arg UpdateRouteParams) error 
 		arg.MatchProfile,
 		arg.BackendsJson,
 		arg.OverflowWaitSeconds,
+		arg.Strategy,
+		arg.ProvidersJson,
 		arg.ID,
 	)
 	return err

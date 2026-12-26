@@ -37,6 +37,7 @@ type jobRow struct {
 	HeadBranch   string     `json:"headBranch"`
 	Event        string     `json:"event"`
 	ForkFullName string     `json:"forkFullName"`
+	RunnerLabel  string     `json:"runnerLabel"`
 }
 
 // jobStatsRow is JobStats.
@@ -84,9 +85,18 @@ func intBoolPtr(v *int64) *bool {
 }
 
 func toJobRow(j dbgen.Job, backendNames map[int64]string) jobRow {
+	return toJobRowNamed(j, backendNames, nil)
+}
+
+func toJobRowNamed(j dbgen.Job, backendNames, providerNames map[int64]string) jobRow {
 	var backend *string
 	if j.BackendID != nil {
 		if name, ok := backendNames[*j.BackendID]; ok {
+			backend = &name
+		}
+	}
+	if backend == nil && j.ProviderID != nil {
+		if name, ok := providerNames[*j.ProviderID]; ok {
 			backend = &name
 		}
 	}
@@ -97,10 +107,15 @@ func toJobRow(j dbgen.Job, backendNames map[int64]string) jobRow {
 		CacheMode: j.CacheMode, CacheHit: intBoolPtr(j.CacheHit), QueuedAt: j.QueuedAt,
 		StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, HtmlUrl: j.HtmlUrl,
 		HeadBranch: j.HeadBranch, Event: j.Event, ForkFullName: j.ForkFullName,
+		RunnerLabel: j.RunnerLabel,
 	}
 }
 
 func toJobDetail(j dbgen.Job, backendNames map[int64]string, inst *dbgen.Instance, events []dbgen.JobEvent) jobDetailRow {
+	return toJobDetailNamed(j, backendNames, nil, inst, events)
+}
+
+func toJobDetailNamed(j dbgen.Job, backendNames, providerNames map[int64]string, inst *dbgen.Instance, events []dbgen.JobEvent) jobDetailRow {
 	labels := []string{}
 	_ = json.Unmarshal([]byte(j.Labels), &labels)
 	evs := make([]jobEventRow, 0, len(events))
@@ -115,7 +130,7 @@ func toJobDetail(j dbgen.Job, backendNames map[int64]string, inst *dbgen.Instanc
 		}
 	}
 	return jobDetailRow{
-		jobRow: toJobRow(j, backendNames), Labels: labels, BackendID: j.BackendID,
+		jobRow: toJobRowNamed(j, backendNames, providerNames), Labels: labels, BackendID: j.BackendID,
 		Attempts: j.Attempts, Instance: ir, Events: evs,
 	}
 }
@@ -131,6 +146,8 @@ type routeRow struct {
 	MatchProfile        string         `json:"matchProfile"`
 	Backends            []routeBackend `json:"backends"`
 	OverflowWaitSeconds int64          `json:"overflowWaitSeconds"`
+	Strategy            string         `json:"strategy"`
+	Providers           []int64        `json:"providers"`
 }
 
 func toRouteRow(rt dbgen.Route) routeRow {
@@ -138,6 +155,38 @@ func toRouteRow(rt dbgen.Route) routeRow {
 		ID: rt.ID, Position: rt.Position, MatchRepo: rt.MatchRepo,
 		MatchVisibility: rt.MatchVisibility, MatchProfile: rt.MatchProfile,
 		Backends: parseRouteBackends(rt.BackendsJson), OverflowWaitSeconds: rt.OverflowWaitSeconds,
+		Strategy: rt.Strategy, Providers: parseProviderIDs(rt.ProvidersJson),
+	}
+}
+
+// providerRow is Provider.
+type providerRow struct {
+	ID               int64             `json:"id"`
+	Slug             string            `json:"slug"`
+	Name             string            `json:"name"`
+	Enabled          bool              `json:"enabled"`
+	Labels           map[string]string `json:"labels"`
+	MonthlyMinuteCap int64             `json:"monthlyMinuteCap"`
+	MonthlyStartCap  int64             `json:"monthlyStartCap"`
+	DailyStartCap    int64             `json:"dailyStartCap"`
+	ConcurrencyLimit int64             `json:"concurrencyLimit"`
+	Priority         int64             `json:"priority"`
+	Weight           int64             `json:"weight"`
+	UsageMinutes     int64             `json:"usageMinutes"`
+	UsageStarts      int64             `json:"usageStarts"`
+	UsageDayStarts   int64             `json:"usageDayStarts"`
+	Preset           bool              `json:"preset"`
+	InUse            int64             `json:"inUse"`
+}
+
+func toProviderRow(p dbgen.Provider, inUse int64) providerRow {
+	return providerRow{
+		ID: p.ID, Slug: p.Slug, Name: p.Name, Enabled: p.Enabled != 0,
+		Labels: parseProviderLabels(p.LabelsJson), MonthlyMinuteCap: p.MonthlyMinuteCap,
+		MonthlyStartCap: p.MonthlyStartCap, DailyStartCap: p.DailyStartCap,
+		ConcurrencyLimit: p.ConcurrencyLimit, Priority: p.Priority, Weight: p.Weight,
+		UsageMinutes: p.UsageMinutes, UsageStarts: p.UsageStarts, UsageDayStarts: p.UsageDayStarts,
+		Preset: p.Preset != 0, InUse: inUse,
 	}
 }
 

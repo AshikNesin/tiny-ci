@@ -165,6 +165,19 @@ func (s *Server) backendNames(ctx context.Context) map[int64]string {
 	return names
 }
 
+func (s *Server) hostNames(ctx context.Context) (backends, providers map[int64]string) {
+	backends = s.backendNames(ctx)
+	providers = map[int64]string{}
+	rows, err := dbgen.New(s.DB).ListProviders(ctx)
+	if err != nil {
+		return backends, providers
+	}
+	for _, p := range rows {
+		providers[p.ID] = p.Name
+	}
+	return backends, providers
+}
+
 func (s *Server) handleV1Jobs(w http.ResponseWriter, r *http.Request) {
 	q := dbgen.New(s.DB)
 	limit := int64(100)
@@ -183,10 +196,10 @@ func (s *Server) handleV1Jobs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
-	names := s.backendNames(r.Context())
+	backends, providers := s.hostNames(r.Context())
 	rows := make([]jobRow, 0, len(jobs))
 	for _, j := range jobs {
-		rows = append(rows, toJobRow(j, names))
+		rows = append(rows, toJobRowNamed(j, backends, providers))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"jobs": rows,
@@ -217,7 +230,10 @@ func (s *Server) handleV1JobDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	events, _ := q.ListJobEvents(r.Context(), id)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"job": toJobDetail(job, s.backendNames(r.Context()), inst, events),
+		"job": func() jobDetailRow {
+			b, p := s.hostNames(r.Context())
+			return toJobDetailNamed(job, b, p, inst, events)
+		}(),
 	})
 }
 
@@ -243,7 +259,14 @@ func (s *Server) handleV1Routes(w http.ResponseWriter, r *http.Request) {
 		}
 		brief = append(brief, routerBackendRow{ID: b.ID, Name: b.Name, Kind: b.Kind, Arch: b.Arch, Slots: b.Slots})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"routes": rows, "backends": brief})
+	providers := []providerRow{}
+	if list, err := q.ListProviders(r.Context()); err == nil {
+		for _, p := range list {
+			live, _ := q.CountLiveProviderJobs(r.Context(), &p.ID)
+			providers = append(providers, toProviderRow(p, live))
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routes": rows, "backends": brief, "providers": providers})
 }
 
 type routeBody struct {
@@ -252,6 +275,8 @@ type routeBody struct {
 	MatchProfile        string         `json:"matchProfile"`
 	Backends            []routeBackend `json:"backends"`
 	OverflowWaitSeconds int64          `json:"overflowWaitSeconds"`
+	Strategy            string         `json:"strategy"`
+	Providers           []int64        `json:"providers"`
 }
 
 func (in routeBody) validate() error {
@@ -261,11 +286,14 @@ func (in routeBody) validate() error {
 	if in.MatchRepo != "" && strings.ContainsAny(in.MatchRepo, " \t'\"") {
 		return errors.New("repository match must be owner/name, owner/* or empty")
 	}
-	if len(in.Backends) == 0 {
-		return errors.New("a rule needs at least one host")
+	if len(in.Backends) == 0 && len(in.Providers) == 0 {
+		return errors.New("a rule needs at least one host or provider")
 	}
 	if in.OverflowWaitSeconds < 0 || in.OverflowWaitSeconds > 3600 {
 		return errors.New("overflow wait must be 0–3600 seconds")
+	}
+	if in.Strategy != "" && in.Strategy != "ordered" && in.Strategy != "round_robin" {
+		return errors.New("strategy must be ordered or round_robin")
 	}
 	return nil
 }
@@ -288,10 +316,15 @@ func (s *Server) handleV1CreateRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	position := int64(len(routes))
 	backendsJSON, _ := json.Marshal(in.Backends)
+	providersJSON, _ := json.Marshal(in.Providers)
+	strategy := in.Strategy
+	if strategy == "" {
+		strategy = "ordered"
+	}
 	res, err := q.CreateRoute(r.Context(), dbgen.CreateRouteParams{
 		Position: position, MatchRepo: in.MatchRepo, MatchVisibility: in.MatchVisibility,
 		MatchProfile: in.MatchProfile, BackendsJson: string(backendsJSON),
-		OverflowWaitSeconds: in.OverflowWaitSeconds,
+		OverflowWaitSeconds: in.OverflowWaitSeconds, Strategy: strategy, ProvidersJson: string(providersJSON),
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
@@ -325,9 +358,15 @@ func (s *Server) handleV1UpdateRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	q := dbgen.New(s.DB)
 	backendsJSON, _ := json.Marshal(in.Backends)
+	providersJSON, _ := json.Marshal(in.Providers)
+	strategy := in.Strategy
+	if strategy == "" {
+		strategy = "ordered"
+	}
 	if err := q.UpdateRoute(r.Context(), dbgen.UpdateRouteParams{
 		MatchRepo: in.MatchRepo, MatchVisibility: in.MatchVisibility, MatchProfile: in.MatchProfile,
-		BackendsJson: string(backendsJSON), OverflowWaitSeconds: in.OverflowWaitSeconds, ID: id,
+		BackendsJson: string(backendsJSON), OverflowWaitSeconds: in.OverflowWaitSeconds,
+		Strategy: strategy, ProvidersJson: string(providersJSON), ID: id,
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
@@ -645,7 +684,8 @@ func (s *Server) dropBackendFromRoutes(ctx context.Context, q *dbgen.Queries, ba
 		raw, _ := json.Marshal(kept)
 		if err := q.UpdateRoute(ctx, dbgen.UpdateRouteParams{
 			MatchRepo: rt.MatchRepo, MatchVisibility: rt.MatchVisibility, MatchProfile: rt.MatchProfile,
-			BackendsJson: string(raw), OverflowWaitSeconds: rt.OverflowWaitSeconds, ID: rt.ID,
+			BackendsJson: string(raw), OverflowWaitSeconds: rt.OverflowWaitSeconds,
+			Strategy: rt.Strategy, ProvidersJson: rt.ProvidersJson, ID: rt.ID,
 		}); err != nil {
 			return err
 		}
@@ -792,6 +832,10 @@ func (s *Server) handleV1CreateProfile(w http.ResponseWriter, r *http.Request) {
 func validProfileName(name string) bool {
 	// "…-pr-7" would read as a pull request label (labels.go).
 	if len(name) > 40 || name == "" || prSuffixRE.MatchString(name) {
+		return false
+	}
+	// Reserved: the relay job and one-time routed labels (labels.go).
+	if name == relayProfile || name == "relay" || strings.HasPrefix(name, "r-") {
 		return false
 	}
 	for _, c := range name {
@@ -1036,6 +1080,186 @@ func (s *Server) handleV1UpdateRepo(w http.ResponseWriter, r *http.Request) {
 	s.audit(r.Context(), "admin", "repo.update", rp.FullName)
 	s.scheduler.wakeNow()
 	writeJSON(w, http.StatusOK, s.loadHostRouting(r.Context()).repoRow(rp))
+}
+
+// ---- providers ----
+
+func (s *Server) handleV1Providers(w http.ResponseWriter, r *http.Request) {
+	q := dbgen.New(s.DB)
+	list, err := q.ListProviders(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	now := time.Now()
+	rows := make([]providerRow, 0, len(list))
+	for _, p := range list {
+		minutes, starts, dayStarts := s.providerUsage(r.Context(), p, now)
+		p.UsageMinutes, p.UsageStarts, p.UsageDayStarts = minutes, starts, dayStarts
+		live, _ := q.CountLiveProviderJobs(r.Context(), &p.ID)
+		rows = append(rows, toProviderRow(p, live))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"providers": rows})
+}
+
+type providerBody struct {
+	Name             string            `json:"name"`
+	Slug             string            `json:"slug"`
+	Enabled          *bool             `json:"enabled"`
+	Labels           map[string]string `json:"labels"`
+	MonthlyMinuteCap *int64            `json:"monthlyMinuteCap"`
+	MonthlyStartCap  *int64            `json:"monthlyStartCap"`
+	DailyStartCap    *int64            `json:"dailyStartCap"`
+	ConcurrencyLimit *int64            `json:"concurrencyLimit"`
+	Priority         *int64            `json:"priority"`
+	Weight           *int64            `json:"weight"`
+}
+
+func (s *Server) handleV1CreateProvider(w http.ResponseWriter, r *http.Request) {
+	var in providerBody
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if len(in.Labels) == 0 {
+		writeErr(w, http.StatusBadRequest, "at least one runs-on label is required")
+		return
+	}
+	slug := strings.TrimSpace(in.Slug)
+	if slug == "" {
+		slug = slugify(name)
+	}
+	labels, _ := json.Marshal(in.Labels)
+	enabled := int64(0)
+	if in.Enabled != nil && *in.Enabled {
+		enabled = 1
+	}
+	res, err := dbgen.New(s.DB).InsertProvider(r.Context(), dbgen.InsertProviderParams{
+		Slug: slug, Name: name, Enabled: enabled, LabelsJson: string(labels),
+		MonthlyMinuteCap: deref64(in.MonthlyMinuteCap), MonthlyStartCap: deref64(in.MonthlyStartCap),
+		DailyStartCap: deref64(in.DailyStartCap), ConcurrencyLimit: deref64(in.ConcurrencyLimit),
+		Priority: deref64or(in.Priority, 100), Weight: deref64or(in.Weight, 1), Preset: 0,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "could not add the provider (name or slug already used)")
+		return
+	}
+	id, _ := res.LastInsertId()
+	p, err := dbgen.New(s.DB).GetProvider(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "provider.create", name)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{"provider": toProviderRow(p, 0)})
+}
+
+func (s *Server) handleV1UpdateProvider(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad provider id")
+		return
+	}
+	q := dbgen.New(s.DB)
+	p, err := q.GetProvider(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such provider")
+		return
+	}
+	var in providerBody
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if in.Name != "" {
+		p.Name = strings.TrimSpace(in.Name)
+	}
+	if in.Enabled != nil {
+		if *in.Enabled {
+			p.Enabled = 1
+		} else {
+			p.Enabled = 0
+		}
+	}
+	if in.Labels != nil {
+		raw, _ := json.Marshal(in.Labels)
+		p.LabelsJson = string(raw)
+	}
+	if in.MonthlyMinuteCap != nil {
+		p.MonthlyMinuteCap = *in.MonthlyMinuteCap
+	}
+	if in.MonthlyStartCap != nil {
+		p.MonthlyStartCap = *in.MonthlyStartCap
+	}
+	if in.DailyStartCap != nil {
+		p.DailyStartCap = *in.DailyStartCap
+	}
+	if in.ConcurrencyLimit != nil {
+		p.ConcurrencyLimit = *in.ConcurrencyLimit
+	}
+	if in.Priority != nil {
+		p.Priority = *in.Priority
+	}
+	if in.Weight != nil {
+		p.Weight = *in.Weight
+	}
+	if err := q.UpdateProvider(r.Context(), dbgen.UpdateProviderParams{
+		Name: p.Name, Enabled: p.Enabled, LabelsJson: p.LabelsJson,
+		MonthlyMinuteCap: p.MonthlyMinuteCap, MonthlyStartCap: p.MonthlyStartCap,
+		DailyStartCap: p.DailyStartCap, ConcurrencyLimit: p.ConcurrencyLimit,
+		Priority: p.Priority, Weight: p.Weight, ID: p.ID,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "provider.update", p.Name)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleV1DeleteProvider(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad provider id")
+		return
+	}
+	q := dbgen.New(s.DB)
+	p, err := q.GetProvider(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no such provider")
+		return
+	}
+	if p.Preset != 0 {
+		writeErr(w, http.StatusBadRequest, "preset providers can be disabled, not deleted")
+		return
+	}
+	if err := q.DeleteProvider(r.Context(), id); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.audit(r.Context(), "admin", "provider.delete", p.Name)
+	s.scheduler.wakeNow()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func deref64(v *int64) int64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func deref64or(v *int64, def int64) int64 {
+	if v == nil {
+		return def
+	}
+	return *v
 }
 
 // ---- github status ----

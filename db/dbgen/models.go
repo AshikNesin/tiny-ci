@@ -156,6 +156,8 @@ type Job struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
 	HeadSha       string     `json:"head_sha"`
+	ProviderID    *int64     `json:"provider_id"`
+	RunnerLabel   string     `json:"runner_label"`
 }
 
 type JobEvent struct {
@@ -193,6 +195,42 @@ type Profile struct {
 	CreatedAt     time.Time  `json:"created_at"`
 }
 
+type Provider struct {
+	ID               int64     `json:"id"`
+	Slug             string    `json:"slug"`
+	Name             string    `json:"name"`
+	Enabled          int64     `json:"enabled"`
+	LabelsJson       string    `json:"labels_json"`
+	MonthlyMinuteCap int64     `json:"monthly_minute_cap"`
+	MonthlyStartCap  int64     `json:"monthly_start_cap"`
+	DailyStartCap    int64     `json:"daily_start_cap"`
+	ConcurrencyLimit int64     `json:"concurrency_limit"`
+	Priority         int64     `json:"priority"`
+	Weight           int64     `json:"weight"`
+	UsageMonth       string    `json:"usage_month"`
+	UsageMinutes     int64     `json:"usage_minutes"`
+	UsageStarts      int64     `json:"usage_starts"`
+	UsageDay         string    `json:"usage_day"`
+	UsageDayStarts   int64     `json:"usage_day_starts"`
+	Preset           int64     `json:"preset"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+type Relay struct {
+	GithubJobID     int64     `json:"github_job_id"`
+	RunID           int64     `json:"run_id"`
+	RepoID          int64     `json:"repo_id"`
+	Os              string    `json:"os"`
+	Arch            string    `json:"arch"`
+	Cpus            int64     `json:"cpus"`
+	TargetKind      string    `json:"target_kind"`
+	TargetID        int64     `json:"target_id"`
+	RunnerLabel     string    `json:"runner_label"`
+	DownstreamJobID *int64    `json:"downstream_job_id"`
+	AnsweredAt      time.Time `json:"answered_at"`
+}
+
 type Repo struct {
 	ID                 int64      `json:"id"`
 	InstallationID     int64      `json:"installation_id"`
@@ -221,6 +259,13 @@ type Route struct {
 	BackendsJson        string    `json:"backends_json"`
 	OverflowWaitSeconds int64     `json:"overflow_wait_seconds"`
 	CreatedAt           time.Time `json:"created_at"`
+	Strategy            string    `json:"strategy"`
+	ProvidersJson       string    `json:"providers_json"`
+}
+
+type RouterState struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 type Session struct {

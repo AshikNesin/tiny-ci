@@ -12,6 +12,8 @@ import type {
   Profile,
   ProfileInput,
   RepoInput,
+  Provider,
+  ProviderInput,
   RepoRow,
   Route,
   RouteInput,
@@ -42,6 +44,7 @@ export interface JobDetailResponse {
 export interface RouterResponse {
   routes: Route[];
   backends: RouterBackend[];
+  providers: Provider[];
 }
 
 /**
@@ -83,6 +86,7 @@ export const keys = {
   job: (id: number) => ["jobs", id] as const,
   router: ["router"] as const,
   backends: ["backends"] as const,
+  providers: ["providers"] as const,
   sessions: ["sessions"] as const,
   profiles: ["profiles"] as const,
   caches: ["caches"] as const,
@@ -113,6 +117,13 @@ export const tinyCi = {
     apiClient.patch<{ ok: boolean }>(`/backends/${id}`, input),
   deleteBackend: (id: number) => apiClient.delete(`/backends/${id}`),
   newJoinCode: (id: number) => apiClient.post<{ code: string }>(`/backends/${id}/join-code`),
+
+  // ---- providers ----
+  listProviders: () => apiClient.get<{ providers: Provider[] }>("/providers"),
+  createProvider: (input: ProviderInput) => apiClient.post<{ provider: Provider }>("/providers", input),
+  updateProvider: (id: number, input: Partial<ProviderInput> & { enabled?: boolean }) =>
+    apiClient.patch<{ ok: boolean }>(`/providers/${id}`, input),
+  deleteProvider: (id: number) => apiClient.delete(`/providers/${id}`),
 
   // ---- cloud sessions ----
   listSessions: () => apiClient.get<SessionsResponse>("/sessions"),
@@ -181,6 +192,9 @@ export const useRouter = () =>
 
 export const useBackends = () =>
   useQuery({ queryKey: keys.backends, queryFn: tinyCi.listBackends, refetchInterval: 5000 });
+
+export const useProviders = () =>
+  useQuery({ queryKey: keys.providers, queryFn: tinyCi.listProviders, refetchInterval: 5000 });
 
 export const useSessions = () =>
   useQuery({ queryKey: keys.sessions, queryFn: tinyCi.listSessions, refetchInterval: 5000 });

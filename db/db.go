@@ -44,6 +44,7 @@ var appliedUnrecorded = map[int]func(*sql.DB) bool{
 	3: func(db *sql.DB) bool { return columnExists(db, "backends", "updated_at") },
 	5: func(db *sql.DB) bool { return columnExists(db, "repos", "fork_seen_at") },
 	6: func(db *sql.DB) bool { return columnExists(db, "repos", "allow_sessions") },
+	7: func(db *sql.DB) bool { return columnExists(db, "routes", "strategy") },
 }
 
 func columnExists(db *sql.DB, table, column string) bool {

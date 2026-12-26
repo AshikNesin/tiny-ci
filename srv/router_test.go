@@ -76,6 +76,23 @@ func TestRouteBasics(t *testing.T) {
 	}
 }
 
+func TestRouteRoundRobin(t *testing.T) {
+	rules := []routeRule{{
+		ID: 1, Strategy: "round_robin",
+		Backends: []routeBackend{{BackendID: 10}, {BackendID: 20}},
+	}}
+	backends := map[int64]backendSnapshot{
+		10: snap(10, "exe.dev", "exedev", "either", 4, true, true, true, true),
+		20: snap(20, "Mac mini", "agent", "arm64", 3, true, true, true, true),
+	}
+	job := jobForRoute{RepoFullName: "acme/widget", Visibility: "private", Profile: "default", ProfileArch: "either", RepoAllowedOnHost: true}
+	d0 := route(routeInput{Job: job, Rules: rules, Backends: backends, Now: baseNow, Cursor: 0})
+	d1 := route(routeInput{Job: job, Rules: rules, Backends: backends, Now: baseNow, Cursor: 1})
+	if !d0.Chosen || !d1.Chosen || d0.BackendID == d1.BackendID {
+		t.Fatalf("round-robin should alternate, got %d then %d", d0.BackendID, d1.BackendID)
+	}
+}
+
 // A busy preferred backend holds the job until the rule's overflow wait
 // elapses, then the next backend is used (PRD §5).
 func TestRouteOverflowWait(t *testing.T) {
