@@ -269,8 +269,23 @@ if [ -z "$JIT_VAL" ]; then echo "missing jit" >&2; exit 2; fi
 useradd -m -s /bin/bash runner 2>/dev/null || true
 RDIR=/home/runner/actions-runner
 mkdir -p "$RDIR"
-curl -fsSL --retry 2 %q | tar -xz -C "$RDIR"
-chown -R runner:runner "$RDIR"
+(
+  curl -fsSL --retry 2 %q | tar -xz -C "$RDIR"
+  chown -R runner:runner "$RDIR"
+) &
+P_RUN=$!
+(
+  if ! command -v sudo >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null 2>&1
+  fi
+  mkdir -p /etc/sudoers.d
+  printf 'runner ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/runner
+  chmod 0440 /etc/sudoers.d/runner
+) &
+P_SUDO=$!
+wait "$P_RUN"
+wait "$P_SUDO"
 JIT_FILE=$(mktemp /home/runner/.jit.XXXXXX)
 chmod 600 "$JIT_FILE"
 printf '%%s' "$JIT_VAL" > "$JIT_FILE"
